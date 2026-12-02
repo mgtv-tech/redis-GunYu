@@ -72,6 +72,8 @@ pull-request workflow runs this gate on both Ubuntu and macOS.
   `SMOKE_COVERAGE=1` to build GunYu with Go coverage and collect each case in
   its own `covdata/` directory. Each case exports `coverage.out` and records
   each started GunYu PID as `collected` or `missing` in `coverage-pids.tsv`.
+  CI builds the two coverage-enabled smoke jobs with Go 1.25.10 so that
+  concurrent exits of the sync process can finish writing counter files.
   A force-killed process may be missing. A case with no covered statements
   fails the collection gate. Use a fresh run ID for each collection.
 - On master, CI combines the unit profile, integration profiles from both Redis
