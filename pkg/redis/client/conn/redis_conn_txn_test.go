@@ -168,6 +168,82 @@ func TestTxnBatcherReturnsQueueTimeErrorBeforeExecAbort(t *testing.T) {
 	}
 }
 
+func TestTxnBatcherKeepsStandaloneConnAliveOnQueueTimeRedisError(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	conn := &RedisConn{
+		conn:        clientConn,
+		protoReader: proto.NewReader(clientConn, ReaderBufferSize),
+		protoWriter: proto.NewWriter(clientConn, WriterBufferSize),
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		rd := proto.NewReader(serverConn, ReaderBufferSize)
+		want := [][]string{
+			{"multi"},
+			{"eval", "return 1", "0"},
+			{"exec"},
+		}
+		for _, expected := range want {
+			reply, err := rd.ReadReply()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			got, err := readCommand(reply)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			if !reflect.DeepEqual(got, expected) {
+				serverErr <- fmt.Errorf("unexpected command: got=%v want=%v", got, expected)
+				return
+			}
+		}
+		if _, err := serverConn.Write([]byte("+OK\r\n-NOPERM User gunyu has no permissions to run the 'eval' command\r\n-EXECABORT Transaction discarded because of previous errors.\r\n")); err != nil {
+			serverErr <- err
+			return
+		}
+
+		// Connection must remain open and frame-aligned for subsequent commands.
+		reply, err := rd.ReadReply()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		got, err := readCommand(reply)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if !reflect.DeepEqual(got, []string{"ping"}) {
+			serverErr <- fmt.Errorf("unexpected follow-up command: %v", got)
+			return
+		}
+		_, err = serverConn.Write([]byte("+PONG\r\n"))
+		serverErr <- err
+	}()
+
+	batcher := conn.NewTxnBatcher()
+	if err := batcher.Put("eval", "return 1", "0"); err != nil {
+		t.Fatalf("put eval failed: %v", err)
+	}
+	if _, err := batcher.Exec(); err == nil {
+		t.Fatal("expected queue-time NOPERM error")
+	}
+
+	pong, err := common.String(conn.Do("ping"))
+	if err != nil || pong != "PONG" {
+		t.Fatalf("expected standalone conn to remain healthy after queue-time error, got reply=%q err=%v", pong, err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server assertion failed: %v", err)
+	}
+}
+
 func readCommand(reply interface{}) ([]string, error) {
 	values, err := common.Values(reply, nil)
 	if err != nil {

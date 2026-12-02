@@ -86,6 +86,14 @@ func (be *BinEntry) CanRestore() bool {
 	return true
 }
 
+// CheckReplayVersion reports when the target cannot represent an RDB object's data.
+func (be *BinEntry) CheckReplayVersion(targetVersion string) error {
+	if hashFieldExpiryType(be.Type) && !util.VersionGE(targetVersion, "7.4", util.VersionMinor) {
+		return fmt.Errorf("RDB hash field expiration for key %q requires Redis 7.4 or newer (target %q)", be.Key, targetVersion)
+	}
+	return nil
+}
+
 func (be *BinEntry) FirstBin() bool {
 	if be.ObjectParser != nil {
 		return be.ObjectParser.FirstBin()
@@ -120,6 +128,9 @@ func (l *Loader) Next() (entry *BinEntry, err error) {
 			t = rtype
 		} else {
 			t = l.lastEntry.Type
+			if hashFieldExpiryType(t) {
+				entry.ExpireAt = l.lastEntry.ExpireAt
+			}
 		}
 		entry.Type = t
 		switch t {

@@ -1,12 +1,18 @@
 package syncer
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/mgtv-tech/redis-GunYu/config"
 	"github.com/mgtv-tech/redis-GunYu/pkg/cluster"
+	"github.com/stretchr/testify/require"
 )
 
 func newStateTestSyncer(initialPaused bool) *syncer {
@@ -294,6 +300,43 @@ func TestDelRunIDBeforeInitialResume(t *testing.T) {
 	if got := sy.channel.RunId(); got != "" {
 		t.Fatalf("channel run ID = %q, want empty", got)
 	}
+}
+
+func TestFullSyncClearsOnlyColdSourceHistories(t *testing.T) {
+	storeDir := t.TempDir()
+	current, previous, other := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	for _, id := range []string{current, previous, other} {
+		require.NoError(t, os.Mkdir(filepath.Join(storeDir, id), 0700))
+	}
+	source := miniredis.RunT(t)
+	replyWith := func(previousID string) {
+		source.Server().SetPreHook(func(p *server.Peer, cmd string, args ...string) bool {
+			if !strings.EqualFold(cmd, "info") || len(args) != 1 || !strings.EqualFold(args[0], "replication") {
+				return false
+			}
+			p.WriteBulk("master_replid:" + current + "\r\nmaster_replid2:" + previousID + "\r\n")
+			return true
+		})
+	}
+	sy := NewFullSyncer(SyncerConfig{
+		InitialPaused: true,
+		Input:         config.RedisConfig{Type: config.RedisTypeStandalone, Addresses: []string{source.Addr()}},
+		Channel:       config.ChannelConfig{Storer: &config.StorerConfig{DirPath: storeDir}},
+	}).(*syncer)
+	t.Cleanup(func() { sy.channel.Close() })
+
+	replyWith("../other")
+	_, err := sy.ResetLocalHistory()
+	require.Error(t, err)
+	require.DirExists(t, filepath.Join(storeDir, current))
+	replyWith(previous)
+	ids, err := sy.ResetLocalHistory()
+	require.NoError(t, err)
+	require.Equal(t, []string{current, previous}, ids)
+	require.NoDirExists(t, filepath.Join(storeDir, current))
+	require.NoDirExists(t, filepath.Join(storeDir, previous))
+	require.DirExists(t, filepath.Join(storeDir, other))
+	require.Equal(t, SyncerStatePause, sy.State())
 }
 
 func TestConcurrentPauseCallersWaitForConvergence(t *testing.T) {

@@ -11,7 +11,15 @@ Current scripts:
   Starts two isolated local Redis clusters, launches GunYu in both directions, writes a mixed set of idempotent and non-idempotent commands, and verifies both clusters converge to identical business data by comparing logical key state for a test prefix.
 
 - `run_category2.sh`
-  Runs restart and resume checks in `sync` and `pipeline` modes. Each scenario writes data, waits for convergence, stops both syncers, writes more data while replication is offline, restarts both syncers, then verifies exact final business values, cluster equality, non-zero PSYNC resume offsets, and the expected bisync metadata shape (`latest` for `sync`, `frontier` for `pipeline`).
+  Runs restart and resume checks in `sync`, `pipeline`, and `parallel` modes. Both GunYu processes stop while each Redis Cluster receives its own counter and list writes. The forward process starts first. Its writes must reach the right cluster while the left cluster still has the previous values for the reverse direction. After reverse recovery, both sides must match the expected values and order. The runner checks partial PSYNC on both business shards and the mode-specific metadata (`latest` for `sync`, `frontier` for `pipeline` and `parallel`).
+  It then sends SIGKILL to each direction in turn. The surviving direction
+  must deliver new writes during the outage. After restart, same-slot return
+  markers and exact lists check mirror suppression on both sides. Only the
+  returning direction's business shard may reconnect to its source.
+  The reverse-first outage case runs reverse alone, stops it, and then runs
+  forward alone. It checks each direction's confirmed AOF offset at restart,
+  ordered delivery of separate per-side counters and lists, and that mirrored
+  writes are suppressed when both directions are running again.
 
 - `run_category3.sh`
   Runs the RDB-special-path test set. It first executes focused `syncer` unit tests for mirrored RDB transaction suppression, `keyExists=replace/ignore/error`, RESTORE-vs-expanded replay selection, split-key skip handling, and marker-based replay. It then runs a pure full-sync integration check in `sync` and `pipeline` modes to verify that RDB writes converge on business data while the target only exposes transient bisync markers, with no authoritative `latest`/`commit`/`frontier` metadata before any AOF replay. The current main path does not persist standalone `:rdb:` records.
@@ -78,7 +86,7 @@ SYNC_DELAY_MAX_MS=1000 BENCH_DURATION=30m BENCH_TARGET_QPS_LIST=10000 SCENARIOS=
 WAN_LATENCY=40ms WAN_JITTER=10ms BENCH_DURATION=10m BENCH_TARGET_QPS_LIST=5000 SCENARIOS=sync,pipeline bash ./tests/bisync/run_benchmark_cloud_local.sh
 ```
 
-`run_benchmark.sh` enables per-direction `input.syncDelayTestKey` probes by default. Reports include left-to-right and right-to-left sync-delay p50/p95/p99/max values sampled from each syncer's `/prometheus` endpoint. Set `SYNC_DELAY_MAX_MS=<milliseconds>` to turn the delay check into a hard gate; the default `0` records the numbers without failing the run. `SYNC_DELAY_SAMPLE_INTERVAL_SECONDS` controls the sampling cadence, and `SYNC_DELAY_TEST_KEY_PREFIX` controls the probe key prefix.
+`run_benchmark.sh` enables per-direction `input.syncDelayTestKey` probes by default. Reports include left-to-right and right-to-left sync-delay p50/p95/p99/max values sampled from each syncer's `/prometheus` endpoint. Set `SYNC_DELAY_MAX_MS=<milliseconds>` to turn the delay check into a hard gate; the default `0` records the numbers without failing the run. The qualification matrix and the release workflow use `SYNC_DELAY_MAX_MS=auto`: 1,000 ms for each case, with a 5,000 ms limit for pipeline at 10,000 QPS in the two-minute short benchmark (`BENCH_DURATION=2m`). An explicit numeric limit applies to every case. Each case reports its effective limit. `SYNC_DELAY_SAMPLE_INTERVAL_SECONDS` controls the sampling cadence, and `SYNC_DELAY_TEST_KEY_PREFIX` controls the probe key prefix.
 
 When a benchmark needs distinct local-vs-remote routing, set `FWD_INPUT_ADDRS`, `FWD_OUTPUT_ADDRS`, `REV_INPUT_ADDRS`, and `REV_OUTPUT_ADDRS`. `run_benchmark_cloud_local.sh` wires these automatically so each syncer reads from its colocated source cluster and writes to the remote cluster through the WAN-emulation proxy, while the workload and final compare still use the direct local cluster addresses.
 

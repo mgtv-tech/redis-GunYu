@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"bufio"
 	"errors"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -259,6 +260,7 @@ func TestBisyncControlKeysStayInTargetSlot(t *testing.T) {
 			BisyncLatestCheckpointKey(checkpointName, slotTag),
 			BisyncCommitRecordKey(checkpointName, slotTag, 1),
 			BisyncRdbRecordKey(checkpointName, slotTag, 1),
+			BisyncGCFrontierKey(checkpointName, slotTag),
 		}
 		for _, key := range keys {
 			if got := redispkg.KeyToSlot(key); got != slot {
@@ -272,6 +274,116 @@ func TestBisyncFrontierKeyUsesCheckpointNameOnly(t *testing.T) {
 	checkpointName := "redis-gunyu-checkpoint-bisync:test-a"
 	if got := BisyncFrontierKey(checkpointName); got != checkpointName+":frontier" {
 		t.Fatalf("unexpected frontier key: %s", got)
+	}
+}
+
+func TestNewerBisyncFrontierPrefersHigherSequence(t *testing.T) {
+	older := &BisyncFrontierSnapshot{RunID: "r1", UnitSeq: 1, Offset: 100, MTime: 10}
+	newer := &BisyncFrontierSnapshot{RunID: "r1", UnitSeq: 3, Offset: 300, MTime: 30}
+
+	got := NewerBisyncFrontier(older, newer)
+	if got == nil || got.UnitSeq != 3 || got.Offset != 300 {
+		t.Fatalf("unexpected frontier: %+v", got)
+	}
+	if got == newer {
+		t.Fatalf("expected cloned frontier")
+	}
+}
+
+func TestNewerBisyncFrontierUsesSequenceAcrossReplicationRunIDs(t *testing.T) {
+	previousRun := &BisyncFrontierSnapshot{RunID: "replid2", UnitSeq: 7, Offset: 900, MTime: 20}
+	currentRun := &BisyncFrontierSnapshot{RunID: "current", UnitSeq: 8, Offset: 100, MTime: 10}
+
+	got := NewerBisyncFrontier(previousRun, currentRun)
+	if got == nil || got.RunID != "current" || got.UnitSeq != 8 || got.Offset != 100 {
+		t.Fatalf("expected higher contiguous sequence across run IDs, got %+v", got)
+	}
+}
+
+func TestLoadBisyncGCFrontierSelectsNewestMatchingFence(t *testing.T) {
+	checkpointName := "redis-gunyu-checkpoint-bisync:test-gc-frontier"
+	batcher := &fakeBisyncBatcher{
+		replies: []interface{}{
+			(&BisyncFrontierSnapshot{Version: "v1", RunID: "r1", UnitSeq: 3, Offset: 300, MTime: 3}).HashArgs(),
+			(&BisyncFrontierSnapshot{Version: "v1", RunID: "other", UnitSeq: 9, Offset: 900, MTime: 9}).HashArgs(),
+			(&BisyncFrontierSnapshot{Version: "v1", RunID: "r1", UnitSeq: 5, Offset: 500, MTime: 5}).HashArgs(),
+		},
+	}
+	cli := &fakeBisyncRedis{batchers: []common.CmdBatcher{batcher}}
+
+	frontier, count, err := LoadBisyncGCFrontier(cli, checkpointName, []uint16{0, 1, 2}, []string{"r1"})
+	if err != nil {
+		t.Fatalf("load GC frontier failed: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("unexpected matching fence count: got %d want 2", count)
+	}
+	if frontier == nil || frontier.UnitSeq != 5 || frontier.Offset != 500 {
+		t.Fatalf("unexpected GC frontier: %+v", frontier)
+	}
+	if len(batcher.cmds) != 3 {
+		t.Fatalf("unexpected command count: %d", len(batcher.cmds))
+	}
+	for i, slot := range []uint16{0, 1, 2} {
+		if batcher.cmds[i] != "hgetall" {
+			t.Fatalf("unexpected command %d: %s", i, batcher.cmds[i])
+		}
+		want := BisyncGCFrontierKey(checkpointName, BisyncSlotTag(slot))
+		if got := batcher.args[i][0]; got != want {
+			t.Fatalf("unexpected key %d: got %v want %s", i, got, want)
+		}
+	}
+}
+
+func TestSaveBisyncGCFrontierAndDeleteCommitsUsesOneSlotTransaction(t *testing.T) {
+	checkpointName := "redis-gunyu-checkpoint-bisync:test-gc-transaction"
+	slot := uint16(7189)
+	slotTag := BisyncSlotTag(slot)
+	record1 := &BisyncCommitRecord{Key: BisyncCommitRecordKey(checkpointName, slotTag, 1), UnitSeq: 1, Slot: slot}
+	record2 := &BisyncCommitRecord{Key: BisyncCommitRecordKey(checkpointName, slotTag, 2), UnitSeq: 2, Slot: slot}
+	txn := &fakeBisyncBatcher{replies: []interface{}{"OK", int64(2), int64(2)}}
+	cli := &fakeBisyncRedis{batchers: []common.CmdBatcher{txn}}
+	frontier := &BisyncFrontierSnapshot{Version: "v1", RunID: "r1", UnitSeq: 2, Offset: 200, MTime: 2}
+
+	deleted, err := SaveBisyncGCFrontierAndDeleteCommits(cli, checkpointName, frontier, []*BisyncCommitRecord{record1, record2})
+	if err != nil {
+		t.Fatalf("GC transaction failed: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("unexpected deleted count: got %d want 2", deleted)
+	}
+	if !reflect.DeepEqual(txn.cmds, []string{"eval"}) {
+		t.Fatalf("unexpected transaction commands: %+v", txn.cmds)
+	}
+	want := []interface{}{bisyncGCSlotScript, "4", BisyncGCFrontierKey(checkpointName, slotTag), BisyncCommitIndexKey(checkpointName, slotTag), record1.Key, record2.Key}
+	want = append(want, frontier.HashArgs()...)
+	if !reflect.DeepEqual(txn.args[0], want) {
+		t.Fatalf("unexpected script arguments: got %v want %v", txn.args[0], want)
+	}
+}
+
+func TestSaveBisyncGCFrontierAndDeleteCommitsKeepsFailedSlotIndependent(t *testing.T) {
+	checkpointName := "redis-gunyu-checkpoint-bisync:test-partial-gc"
+	records := []*BisyncCommitRecord{
+		{Key: BisyncCommitRecordKey(checkpointName, BisyncSlotTag(1), 1), UnitSeq: 1, Slot: 1},
+		{Key: BisyncCommitRecordKey(checkpointName, BisyncSlotTag(2), 2), UnitSeq: 2, Slot: 2},
+	}
+	successTxn := &fakeBisyncBatcher{}
+	failureTxn := &fakeBisyncBatcher{err: errors.New("injected slot GC failure")}
+	cli := &fakeBisyncRedis{batchers: []common.CmdBatcher{successTxn, failureTxn}}
+	frontier := &BisyncFrontierSnapshot{Version: "v1", RunID: "r1", UnitSeq: 2, Offset: 200, MTime: 2}
+
+	deleted, err := SaveBisyncGCFrontierAndDeleteCommits(cli, checkpointName, frontier, records)
+	if err == nil || !strings.Contains(err.Error(), "injected slot GC failure") {
+		t.Fatalf("expected partial GC error, got %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("only the successful slot may be counted as deleted: got %d want 1", deleted)
+	}
+	for i, txn := range []*fakeBisyncBatcher{successTxn, failureTxn} {
+		if !reflect.DeepEqual(txn.cmds, []string{"eval"}) {
+			t.Fatalf("unexpected slot transaction %d: %+v", i, txn.cmds)
+		}
 	}
 }
 

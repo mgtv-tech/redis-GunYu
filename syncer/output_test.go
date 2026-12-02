@@ -7,11 +7,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mgtv-tech/redis-GunYu/config"
+	pkgCommon "github.com/mgtv-tech/redis-GunYu/pkg/common"
 	"github.com/mgtv-tech/redis-GunYu/pkg/digest"
 	"github.com/mgtv-tech/redis-GunYu/pkg/rdb"
 	redisclient "github.com/mgtv-tech/redis-GunYu/pkg/redis/client"
@@ -34,7 +36,7 @@ func TestSendCmdsBatchRejectsInjectedReplyError(t *testing.T) {
 		batcher: &fakeReplyBatcher{
 			execReplies: []interface{}{common.RedisError("ERR injected batch failure")},
 		},
-	}, "run-1", sendBuf, false, false)
+	}, "run-1", -1, sendBuf, false, false)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -62,7 +64,7 @@ func TestSendCmdsBatchPipelineClosesWaitOnInjectedReplyError(t *testing.T) {
 					[]interface{}{"OK", common.RedisError("ERR injected pipeline failure")},
 				},
 			},
-		}, "run-1", sendBuf, false, true)
+		}, "run-1", -1, sendBuf, false, true)
 	}()
 
 	select {
@@ -167,6 +169,94 @@ func buildOutputTestRDBPayload(t *testing.T, body []byte) []byte {
 	return out.Bytes()
 }
 
+type outputTestRDBReader struct {
+	ChannelReader
+	payload []byte
+}
+
+func (r outputTestRDBReader) IoReader() *bufio.Reader {
+	return bufio.NewReader(bytes.NewReader(r.payload))
+}
+
+func (r outputTestRDBReader) RunId() string { return "r1" }
+func (r outputTestRDBReader) Left() int64   { return 1000 }
+func (r outputTestRDBReader) Size() int64   { return int64(len(r.payload)) }
+
+type rdbCheckpointRecordingRedis struct {
+	*fakeNamespaceRedis
+	commands         []string
+	checkpointWrites int
+}
+
+func (c *rdbCheckpointRecordingRedis) Do(cmd string, args ...interface{}) (interface{}, error) {
+	cmd = strings.ToLower(cmd)
+	c.commands = append(c.commands, cmd)
+	switch cmd {
+	case "restore":
+		return "OK", nil
+	case "hset":
+		c.checkpointWrites++
+	}
+	return c.fakeNamespaceRedis.Do(cmd, args...)
+}
+
+func TestSendRdbCorruptFooterDoesNotWriteCheckpoint(t *testing.T) {
+	const checkpointKey = "test-rdb-checkpoint"
+	payload := buildOutputTestRDBPayload(t, []byte{rdb.RdbTypeString, 1, 'k', 1, 'v', rdb.RdbFlagEOF})
+	for _, tc := range []struct {
+		name       string
+		corrupt    bool
+		wantWrites int
+		wantOffset string
+	}{
+		{name: "valid_footer", wantWrites: 1, wantOffset: "1000"},
+		{name: "corrupt_footer", corrupt: true, wantWrites: 0, wantOffset: "50"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := outputTestRDBReader{payload: append([]byte(nil), payload...)}
+			if tc.corrupt {
+				reader.payload[len(reader.payload)-1] ^= 1
+			}
+			target := newFakeNamespaceRedis()
+			seedFakeNamespaceHash(t, target, checkpointKey, []interface{}{"r1_runid", "r1", "r1_offset", "50"})
+			recorder := &rdbCheckpointRecordingRedis{fakeNamespaceRedis: target}
+			ro := NewRedisOutput(RedisOutputConfig{
+				InputName:                  t.Name(),
+				CheckpointName:             checkpointKey,
+				EnableResumeFromBreakPoint: true,
+				ReplayRdbParallel:          1,
+				ReplayRdbEnableRestore:     true,
+				MaxProtoBulkLen:            1024,
+				Redis:                      config.RedisConfig{Type: config.RedisTypeStandalone, Version: "7.4.1"},
+			})
+			ro.newRedisConn = func(context.Context) (redisclient.Redis, error) { return recorder, nil }
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err := ro.SendRdb(ctx, reader)
+			offset := target.hashes[checkpointKey]["r1_offset"]
+			t.Logf("input=%x SendRdb error=%v commands=%v checkpoint writes=%d offset=%s",
+				reader.payload, err, recorder.commands, recorder.checkpointWrites, offset)
+
+			if tc.corrupt {
+				if !errors.Is(err, pkgCommon.ErrCorrupted) {
+					t.Errorf("SendRdb error = %v, want ErrCorrupted", err)
+				}
+			} else {
+				if err != nil {
+					t.Errorf("SendRdb error = %v, want nil for valid RDB", err)
+				}
+				if got := strings.Join(recorder.commands, " "); got != "restore hset" {
+					t.Errorf("commands = %q, want RESTORE followed by HSET", got)
+				}
+			}
+			if recorder.checkpointWrites != tc.wantWrites || offset != tc.wantOffset {
+				t.Errorf("checkpoint writes=%d offset=%q, want writes=%d offset=%q",
+					recorder.checkpointWrites, offset, tc.wantWrites, tc.wantOffset)
+			}
+		})
+	}
+}
+
 func TestSendAofRejectsInjectedTxnExecReplyError(t *testing.T) {
 	ro := newReplyTestOutput()
 	ro.cfg.CanTransaction = true
@@ -258,6 +348,40 @@ func TestParseAofCommandEncodesMultiDigitSelectDB(t *testing.T) {
 	}
 	if setCmd.Db != 10 {
 		t.Fatalf("unexpected set db: got %d want %d", setCmd.Db, 10)
+	}
+}
+
+func TestAOFParserKeepsCompletePrefix(t *testing.T) {
+	const startOffset int64 = 100
+	ro := newReplyTestOutput()
+	replayQuit := usync.NewWaitCloser(nil)
+	sendBuf := make(chan cmdExecution, 8)
+
+	var payload bytes.Buffer
+	writeAofCommand(t, &payload, "SELECT", "2")
+	selectOffset := startOffset + int64(payload.Len())
+	writeAofCommand(t, &payload, "INCRBY", "count", "3")
+	incrbyOffset := startOffset + int64(payload.Len())
+	payload.WriteString("*2\r\n$4\r\nINCR\r\n$5\r\nco")
+
+	err := ro.parseAofCommand(replayQuit, bufio.NewReader(&payload), startOffset, sendBuf)
+	if err == nil {
+		t.Error("parseAofCommand returned nil for a truncated command")
+	}
+	if got := len(sendBuf); got != 2 {
+		t.Fatalf("queued %d commands, want 2 (parser error: %v)", got, err)
+	}
+
+	want := []cmdExecution{
+		{Cmd: "select", Db: 2, Args: []interface{}{[]byte("2")}, Offset: selectOffset},
+		{Cmd: "incrby", Db: 2, Args: []interface{}{[]byte("count"), []byte("3")}, Offset: incrbyOffset},
+	}
+	for i, expected := range want {
+		got := <-sendBuf
+		if got.Cmd != expected.Cmd || got.Db != expected.Db || got.Offset != expected.Offset || !reflect.DeepEqual(got.Args, expected.Args) {
+			t.Errorf("command %d = %q DB=%d args=%q offset=%d, want %q DB=%d args=%q offset=%d",
+				i+1, got.Cmd, got.Db, got.Args, got.Offset, expected.Cmd, expected.Db, expected.Args, expected.Offset)
+		}
 	}
 }
 
@@ -442,3 +566,51 @@ func writeAofCommand(t *testing.T, w io.Writer, args ...string) {
 }
 
 var _ redisclient.Redis = (*fakeReplyRedis)(nil)
+
+func TestAOFParserProjectsKeysAfterDBSelection(t *testing.T) {
+	ro := newReplyTestOutput()
+	ro.outFilter.InsertDbBlackList([]int{3})
+	ro.outFilter.InsertPrefixKeyBlackList([]string{"drop:"})
+	wait := usync.NewWaitCloser(nil)
+	defer wait.Close(nil)
+	sendBuf := make(chan cmdExecution, 12)
+
+	var payload bytes.Buffer
+	var offsets []int64
+	for _, command := range [][]string{
+		{"SELECT", "3"},
+		{"SET", "ignored", "v"},
+		{"SELECT", "2"},
+		{"MSET", "keep:a", "A", "drop:x", "X", "keep:b", "B"},
+		{"MSETNX", "keep:c", "C", "drop:x", "X"},
+		{"INCR", "keep:d"},
+	} {
+		writeAofCommand(t, &payload, command...)
+		offsets = append(offsets, int64(payload.Len()))
+	}
+
+	if err := ro.parseAofCommand(wait, bufio.NewReader(&payload), 0, sendBuf); !errors.Is(err, io.EOF) {
+		t.Fatalf("parseAofCommand = %v, want EOF", err)
+	}
+	want := []cmdExecution{
+		{Cmd: "select", Db: 2, Args: []interface{}{[]byte("2")}, Offset: offsets[2]},
+		{Cmd: "mset", Db: 2, Args: []interface{}{[]byte("keep:a"), []byte("A"), []byte("keep:b"), []byte("B")}, Offset: offsets[3]},
+		{Cmd: "incr", Db: 2, Args: []interface{}{[]byte("keep:d")}, Offset: offsets[5]},
+	}
+	gotCount := len(sendBuf)
+	if gotCount != len(want) {
+		t.Errorf("queued %d commands, want %d", gotCount, len(want))
+	}
+	for i := 0; i < gotCount; i++ {
+		got := <-sendBuf
+		if i >= len(want) {
+			t.Errorf("unexpected command %d: %s DB=%d args=%q offset=%d", i+1, got.Cmd, got.Db, got.Args, got.Offset)
+			continue
+		}
+		expected := want[i]
+		if got.Cmd != expected.Cmd || got.Db != expected.Db || got.Offset != expected.Offset || !reflect.DeepEqual(got.Args, expected.Args) {
+			t.Errorf("command %d = %s DB=%d args=%q offset=%d, want %s DB=%d args=%q offset=%d",
+				i+1, got.Cmd, got.Db, got.Args, got.Offset, expected.Cmd, expected.Db, expected.Args, expected.Offset)
+		}
+	}
+}

@@ -12,6 +12,7 @@ SMOKE_CASES="${SMOKE_CASES:-nonbisync,bisync}"
 SMOKE_PORT_BASE="${SMOKE_PORT_BASE:-}"
 REDIS_SERVER_BIN="$(resolve_redis_server_bin REDIS_SERVER_BIN REDIS_DEPLOY_ROOT)"
 mkdir -p "${ARTIFACT_ROOT}"
+ARTIFACT_ROOT="$(cd "${ARTIFACT_ROOT}" && pwd)"
 
 IFS=',' read -r -a requested_smoke_cases <<< "${SMOKE_CASES}"
 if [[ ${#requested_smoke_cases[@]} -eq 0 ]]; then
@@ -70,20 +71,46 @@ run_case() {
   shift
   local case_root="${ARTIFACT_ROOT}/${name}"
   local log_file="${ARTIFACT_ROOT}/${name}.log"
+  local case_status=0
   mkdir -p "${case_root}"
+  if [[ "${SMOKE_COVERAGE:-0}" == 1 ]]; then
+    local GOCOVERDIR="${case_root}/covdata"
+    export GOCOVERDIR
+    mkdir "${GOCOVERDIR}" || return 1
+  fi
   echo "[e2e-smoke] case=${name}"
   if TMPDIR="${case_root}" KEEP_TMP=1 REDIS_SERVER_BIN="${REDIS_SERVER_BIN}" "$@" >"${log_file}" 2>&1; then
     printf '%s\tPASS\n' "${name}" >> "${ARTIFACT_ROOT}/status.tsv"
   else
     printf '%s\tFAIL\n' "${name}" >> "${ARTIFACT_ROOT}/status.tsv"
     tail -n 100 "${log_file}" >&2 || true
-    return 1
+    case_status=1
   fi
+  if [[ "${SMOKE_COVERAGE:-0}" == 1 ]]; then
+    local pid
+    local -a counters
+    test -s "${GOCOVERDIR}/started.pids" || return 1
+    while read -r pid; do
+      counters=( "${GOCOVERDIR}"/covcounters.*."${pid}".* )
+      if [[ -s "${counters[0]}" ]]; then
+        printf '%s\tcollected\n' "${pid}"
+      else
+        printf '%s\tmissing\n' "${pid}"
+      fi
+    done < "${GOCOVERDIR}/started.pids" > "${case_root}/coverage-pids.tsv"
+    go tool covdata textfmt -i="${GOCOVERDIR}" -o="${case_root}/coverage.out" || return 1
+    awk 'NR>1 && $3>0 {hit=1} END {exit !hit}' "${case_root}/coverage.out" || return 1
+  fi
+  return "${case_status}"
 }
 
 BASE="$(choose_port_base)"
 FAILURES=0
 : > "${ARTIFACT_ROOT}/status.tsv"
+if [[ "${SMOKE_COVERAGE:-0}" == 1 ]]; then
+  export SMOKE_COVER_BINARY="${ARTIFACT_ROOT}/redisGunYu.cover"
+  (cd "${ROOT}" && go build -cover -covermode=atomic -o "${SMOKE_COVER_BINARY}" .)
+fi
 
 {
   echo "run_id=${RUN_ID}"

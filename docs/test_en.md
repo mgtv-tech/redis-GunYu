@@ -109,6 +109,9 @@ Note: the codebase supports Redis 8 RDB version 13 and the Redis 8 cluster `SLOT
 | 6.0  | 4.0  | Passed  |   |
 | 5.0  | 4.0  | Passed  |   |
 | 8.x | 8.x | Smoke passed | RDB v13, `SLOT_INFO`, and core smoke are verified; release durability is pending |
+| 8.0.0 / 8.6.2 | 7.4.1 | Explicit rejection verified | In standalone one-way AOF replay, an unfiltered `HSETEX` stops the GunYu process before dispatch. In both `sync` and `pipeline`, the persisted checkpoint stays before the rejected write. |
+
+To reproduce both modes, run `bash tests/integration/run_hsetex_compatibility.sh /path/to/redis-8/redis-server /path/to/redis-7.4.1/redis-server` once per source version. Each server needs its matching `redis-cli` in the same directory.
 
 
 
@@ -180,6 +183,8 @@ All runners retain logs and structured results below `.artifacts/tests/`.
 
 
 ## Consistency Testing
+
+The bisync and nonbisync workload CLIs count an individual command after checking the Redis reply. A rejected command fails the run. If a reply to an increment or script is lost, the write may already have executed. The CLI stops without counting or resending it. A confirmed dial failure can be retried before dispatch. The same-slot transaction workload retries transient local queue failures. Once EXEC has been submitted, a lost reply ends the run with an unknown outcome and zero confirmed transaction commands.
 
 ### Offline Testing
 

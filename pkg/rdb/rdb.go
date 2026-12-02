@@ -1,6 +1,7 @@
 package rdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,39 +39,44 @@ func WithFailOnModuleAux() RdbParseOption {
 }
 
 func ParseRdb(reader io.Reader, rbytes *atomic.Int64, size int, options ...RdbParseOption) chan *BinEntry {
+	return ParseRdbContext(context.Background(), reader, rbytes, size, options...)
+}
+
+// ParseRdbContext stops producing entries when the consumer cancels replay.
+func ParseRdbContext(ctx context.Context, reader io.Reader, rbytes *atomic.Int64, size int, options ...RdbParseOption) chan *BinEntry {
 	pipe := make(chan *BinEntry, size)
 	usync.SafeGo(func() {
 		defer close(pipe)
+		send := func(entry *BinEntry) {
+			select {
+			case pipe <- entry:
+			case <-ctx.Done():
+			}
+		}
 		l := NewLoader(NewCountReader(reader, rbytes), options...)
 		if err := l.Header(); err != nil {
-			pipe <- &BinEntry{
+			send(&BinEntry{
 				Err: errors.Join(common.ErrCorrupted, fmt.Errorf("parse rdb header error : %w", err)),
-			}
+			})
 			return
 		}
-		for {
-			if entry, err := l.Next(); err != nil {
-				pipe <- &BinEntry{
-					Err: err,
-				}
+		for ctx.Err() == nil {
+			entry, err := l.Next()
+			if err != nil {
+				send(&BinEntry{Err: err})
 				return
-			} else {
-				if entry != nil {
-					pipe <- entry
-				} else {
-					if RdbVersion > 2 {
-						if err := l.Footer(); err != nil {
-							pipe <- &BinEntry{
-								Err: errors.Join(common.ErrCorrupted, fmt.Errorf("parse rdb checksum error : %w", err)),
-							}
-						}
-					}
-					pipe <- &BinEntry{
-						Done: true,
-					}
-					return
+			}
+			if entry != nil {
+				send(entry)
+				continue
+			}
+			if RdbVersion > 2 {
+				if err := l.Footer(); err != nil {
+					send(&BinEntry{Err: errors.Join(common.ErrCorrupted, fmt.Errorf("parse rdb checksum error : %w", err))})
 				}
 			}
+			send(&BinEntry{Done: true})
+			return
 		}
 	}, nil)
 	return pipe

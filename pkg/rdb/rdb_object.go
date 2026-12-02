@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
+	"time"
 
 	"github.com/mgtv-tech/redis-GunYu/pkg/digest"
 	rerror "github.com/mgtv-tech/redis-GunYu/pkg/errors"
@@ -80,7 +82,8 @@ func NewParser(t byte, rdbVersion int64, targetRedisVersion string, targetFuncti
 		p.rdbVersion = rdbVersion
 		p.otype = RdbObjectZSet
 		return p, nil
-	case RdbTypeHash, RdbTypeHashZipmap, RdbTypeHashZiplist, RdbTypeHashListpack:
+	case RdbTypeHash, RdbTypeHashZipmap, RdbTypeHashZiplist, RdbTypeHashListpack,
+		RdbTypeHashMetadataPreGA, RdbTypeHashListpackExPreGA, RdbTypeHashMetadata, RdbTypeHashListpackEx:
 		// hash
 		p := &HashPaser{}
 		p.rtype = t
@@ -181,6 +184,10 @@ func (bp *BaseParser) CreateValueDump() []byte {
 }
 
 func CreateValueDump(rtype byte, data []byte) []byte {
+	version := uint16(6)
+	if hashFieldExpiryType(rtype) {
+		version = 12
+	}
 	var b bytes.Buffer
 	b.Grow(len(data) + 1 + 2 + 8)
 	c := digest.New()
@@ -188,7 +195,7 @@ func CreateValueDump(rtype byte, data []byte) []byte {
 	w.Write([]byte{rtype}) // 1B
 	w.Write(data)          // xB
 	// > redis:3.0.0
-	binary.Write(w, binary.LittleEndian, uint16(6)) // 2B
+	binary.Write(w, binary.LittleEndian, version)   // 2B
 	binary.Write(w, binary.LittleEndian, c.Sum64()) // 8B
 	return b.Bytes()
 }
@@ -206,7 +213,7 @@ func (bp *BaseParser) readBufferBegin(lr *Loader) {
 	if bp.totalEntries-bp.readEntries == 0 {
 		bp.key = r.ReadStringP()
 	} else {
-		bp.key = lr.lastEntry.Key
+		bp.key = lr.lastEntry.ObjectParser.Key()
 	}
 }
 
@@ -222,6 +229,18 @@ func (bp *BaseParser) readBufferEnd(lr *Loader) {
 
 type HashPaser struct {
 	BaseParser
+	minFieldExpireAt uint64
+}
+
+const maxHashFieldExpireAt = 1<<48 - 1
+
+func hashFieldExpiryType(t byte) bool {
+	switch t {
+	case RdbTypeHashMetadataPreGA, RdbTypeHashListpackExPreGA, RdbTypeHashMetadata, RdbTypeHashListpackEx:
+		return true
+	default:
+		return false
+	}
 }
 
 // RdbTypeHash
@@ -235,24 +254,44 @@ func (hp *HashPaser) ReadBuffer(lr *Loader) {
 	hp.cmd = "HSET"
 	r := NewRdbReader(io.TeeReader(lr, &hp.buf))
 	switch hp.rtype {
-	case RdbTypeHash:
+	case RdbTypeHash, RdbTypeHashMetadataPreGA, RdbTypeHashMetadata:
 		var n uint32
-		if hp.totalEntries-hp.readEntries == 0 {
-			rlen := r.ReadLengthP()
-			n = rlen
+		if hp.FirstBin() {
+			if hp.rtype == RdbTypeHashMetadata {
+				hp.minFieldExpireAt = r.ReadUint64P()
+				if hp.minFieldExpireAt > maxHashFieldExpireAt+1 {
+					panic(fmt.Errorf("invalid hash minimum field expiration: %d", hp.minFieldExpireAt))
+				}
+			}
+			count := r.ReadLength64P()
+			if count > math.MaxUint32 {
+				panic(fmt.Errorf("hash field count exceeds RDB replay limit: %d", count))
+			}
+			n = uint32(count)
 			hp.totalEntries = n
 		} else {
 			n = hp.totalEntries - hp.readEntries
+			if hp.rtype == RdbTypeHashMetadata {
+				hp.minFieldExpireAt = lr.lastEntry.ObjectParser.(*HashPaser).minFieldExpireAt
+			}
 		}
-		for i := 0; i < int(n); i++ {
+		for i := uint32(0); i < n; i++ {
+			if hp.rtype != RdbTypeHash {
+				hp.readFieldExpireAt(r)
+			}
 			r.ReadStringP()
 			r.ReadStringP()
 			hp.readEntries++
-			if hp.buf.Len() > maxBinEntryBuffer && i != int(n-1) { // gc
+			if hp.buf.Len() > maxBinEntryBuffer && i != n-1 {
 				break
 			}
 		}
-	case RdbTypeHashZipmap, RdbTypeHashZiplist, RdbTypeHashListpack:
+	case RdbTypeHashZipmap, RdbTypeHashZiplist, RdbTypeHashListpack, RdbTypeHashListpackExPreGA, RdbTypeHashListpackEx:
+		if hp.rtype == RdbTypeHashListpackEx {
+			// The listpack stores absolute timestamps; the leading minimum
+			// expiration is an index hint and is part of the RESTORE payload.
+			r.ReadUint64P()
+		}
 		r.ReadStringP()
 	default:
 		panic(fmt.Errorf("unknown hash type : %v", hp.rtype))
@@ -266,10 +305,12 @@ func (hp *HashPaser) ExecCmd(cb RdbObjExecutor) {
 		hp.ziplist(cb)
 	case RdbTypeHashZipmap:
 		hp.zipmap(cb)
-	case RdbTypeHash:
+	case RdbTypeHash, RdbTypeHashMetadataPreGA, RdbTypeHashMetadata:
 		hp.hash(cb)
 	case RdbTypeHashListpack:
 		hp.listpack(cb)
+	case RdbTypeHashListpackExPreGA, RdbTypeHashListpackEx:
+		hp.listpackEx(cb)
 	}
 }
 
@@ -277,12 +318,44 @@ func (hp *HashPaser) hash(cb RdbObjExecutor) {
 	r := NewRdbReader(bytes.NewReader(hp.buf.Bytes()))
 	curNo := hp.readEntries - hp.historyEntries
 	if hp.FirstBin() {
-		r.ReadLengthP()
+		if hp.rtype == RdbTypeHashMetadata {
+			r.ReadUint64P()
+		}
+		r.ReadLength64P()
 	}
-	for i := 0; i < int(curNo); i++ {
+	for i := uint32(0); i < curNo; i++ {
+		var expireAt uint64
+		if hp.rtype != RdbTypeHash {
+			expireAt = hp.readFieldExpireAt(r)
+		}
 		field := r.ReadStringP()
 		value := r.ReadStringP()
-		panicIfErr(cb(hp.cmd, hp.key, field, value))
+		hp.replayField(cb, field, value, expireAt)
+	}
+}
+
+func (hp *HashPaser) readFieldExpireAt(r *RdbReader) uint64 {
+	expireAt := r.ReadLength64P()
+	if expireAt != 0 && hp.rtype == RdbTypeHashMetadata {
+		delta := expireAt - 1
+		if hp.minFieldExpireAt > maxHashFieldExpireAt || delta > maxHashFieldExpireAt-hp.minFieldExpireAt {
+			panic(fmt.Errorf("invalid hash field expiration delta: %d", delta))
+		}
+		expireAt = hp.minFieldExpireAt + delta
+	}
+	if expireAt > maxHashFieldExpireAt {
+		panic(fmt.Errorf("invalid hash field expiration: %d", expireAt))
+	}
+	return expireAt
+}
+
+func (hp *HashPaser) replayField(cb RdbObjExecutor, field, value []byte, expireAt uint64) {
+	if expireAt != 0 && expireAt <= uint64(time.Now().UnixMilli()) {
+		return
+	}
+	panicIfErr(cb(hp.cmd, hp.key, field, value))
+	if expireAt != 0 {
+		panicIfErr(cb("HPEXPIREAT", hp.key, expireAt, "FIELDS", 1, field))
 	}
 }
 
@@ -313,6 +386,23 @@ func (hp *HashPaser) listpack(cb RdbObjExecutor) {
 		field := listp.Next()
 		value := listp.Next()
 		panicIfErr(cb(hp.cmd, hp.key, field, value))
+	}
+}
+
+func (hp *HashPaser) listpackEx(cb RdbObjExecutor) {
+	r := NewRdbReader(bytes.NewReader(hp.buf.Bytes()))
+	if hp.rtype == RdbTypeHashListpackEx {
+		r.ReadUint64P()
+	}
+	lp := types.NewListpack(r.ReadStringP())
+	for lp.HasNext() {
+		field := lp.Next()
+		value := lp.Next()
+		expireAt := lp.NextInteger()
+		if expireAt < 0 || expireAt > maxHashFieldExpireAt {
+			panic(fmt.Errorf("invalid hash listpack field expiration: %d", expireAt))
+		}
+		hp.replayField(cb, field, value, uint64(expireAt))
 	}
 }
 

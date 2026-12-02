@@ -38,6 +38,12 @@ type MemoryChannel struct {
 	aofWriter   *MemoryAofWriter
 	spaceNotify chan struct{}
 	logger      log.Logger
+
+	// beforeAofSegmentRelease is a test synchronization hook. It runs after
+	// the next segment has been acquired and before the previous segment is
+	// released, allowing the ownership handoff window to be exercised without
+	// relying on goroutine scheduling. Production instances leave it nil.
+	beforeAofSegmentRelease func(current, next *memorySegment)
 }
 
 func NewMemoryChannel(cfg MemoryConf) Channel {
@@ -261,13 +267,19 @@ func (mc *MemoryChannel) appendRdb(writer *MemoryRdbWriter, buf []byte) (int, er
 }
 
 func (mc *MemoryChannel) finishRdb(writer *MemoryRdbWriter, err error) {
-	seg := writer.currentSegment()
-	if seg != nil {
-		seg.close(err)
-	}
-
 	mc.mux.Lock()
 	defer mc.mux.Unlock()
+	seg := writer.currentSegment()
+	if seg != nil {
+		// Close can win a race with ingest when replication is cancelled.
+		// The last segment's right edge counts bytes received, including
+		// segments already reclaimed while streaming a large RDB.
+		if err == nil && seg.right() != writer.rdb.size {
+			err = io.ErrUnexpectedEOF
+		}
+		seg.blob.close(err)
+	}
+
 	if mc.rdbWriter == writer {
 		mc.rdbWriter = nil
 	}
@@ -277,8 +289,8 @@ func (mc *MemoryChannel) finishRdb(writer *MemoryRdbWriter, err error) {
 			mc.totalSize = 0
 		}
 		mc.rdb = nil
-		mc.signalSpaceLocked()
 	}
+	mc.signalSpaceLocked()
 }
 
 func (mc *MemoryChannel) appendAof(writer *MemoryAofWriter, buf []byte) (int, error) {
@@ -382,6 +394,9 @@ func (mc *MemoryChannel) copyAofFrom(seg *memorySegment, offset int64, pipew pip
 				return nil
 			}
 			next.acquire()
+			if mc.beforeAofSegmentRelease != nil {
+				mc.beforeAofSegmentRelease(current, next)
+			}
 			current.release()
 			current = next
 			continue

@@ -1,66 +1,51 @@
 package filter
 
 import (
-	"github.com/mgtv-tech/redis-GunYu/pkg/redis"
 	"sort"
+
+	"github.com/mgtv-tech/redis-GunYu/pkg/redis"
 )
 
 type Range struct {
 	Left, Right uint16
 }
 
+// list contains sorted, disjoint closed intervals.
 type RangeList struct {
-	list     []*Range
-	minLeft  uint16
-	maxRight uint16
+	list []Range
 }
 
-func NewRangeList() *RangeList {
-	return &RangeList{
-		list:     make([]*Range, 0),
-		minLeft:  0,
-		maxRight: 0,
-	}
-}
+func NewRangeList() *RangeList { return &RangeList{} }
 
 func (rl *RangeList) IsSlotInList(key string) bool {
-	keySlot := redis.KeyToSlot(key)
-	if len(rl.list) == 0 {
-		return false
-	}
-	if keySlot < rl.minLeft || keySlot > rl.maxRight {
-		return false
-	}
+	return rl.contains(redis.KeyToSlot(key))
+}
 
-	left, right := 0, len(rl.list)-1
-	for left <= right {
-		mid := left + (right-left)/2
-		if rl.list[mid].Left <= keySlot {
-			if keySlot <= rl.list[mid].Right {
-				return true
-			}
-			left = mid + 1
-		} else {
-			right = mid - 1
-		}
-	}
-	return false
+func (rl *RangeList) contains(slot uint16) bool {
+	i := sort.Search(len(rl.list), func(i int) bool { return rl.list[i].Right >= slot })
+	return i < len(rl.list) && rl.list[i].Left <= slot
 }
 
 func (rl *RangeList) InsertSlotInList(left, right uint16) {
-	if left <= right {
-		newRange := &Range{Left: left, Right: right}
-		i := sort.Search(len(rl.list), func(i int) bool {
-			return rl.list[i].Left > left
-		})
-		rl.list = append(rl.list, nil)
-		copy(rl.list[i+1:], rl.list[i:])
-		rl.list[i] = newRange
-		if left < rl.minLeft {
-			rl.minLeft = left
-		}
-		if right > rl.maxRight {
-			rl.maxRight = right
-		}
+	if left > right {
+		return
 	}
+	first := sort.Search(len(rl.list), func(i int) bool { return rl.list[i].Right >= left })
+	end := first
+	for end < len(rl.list) && rl.list[end].Left <= right {
+		end++
+	}
+	if end == first {
+		rl.list = append(rl.list, Range{})
+		copy(rl.list[first+1:], rl.list[first:])
+	} else {
+		if rl.list[first].Left < left {
+			left = rl.list[first].Left
+		}
+		if rl.list[end-1].Right > right {
+			right = rl.list[end-1].Right
+		}
+		rl.list = append(rl.list[:first+1], rl.list[end:]...)
+	}
+	rl.list[first] = Range{Left: left, Right: right}
 }

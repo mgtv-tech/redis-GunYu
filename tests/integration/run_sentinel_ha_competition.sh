@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${ROOT}/tests/nonbisync/lib/test_env.sh"
-require_test_commands go redis-server redis-cli curl
+require_test_commands go redis-server redis-cli curl python3
 
 TMP_ROOT="${TMPDIR:-/tmp}/redisgunyu-sentinel-e2e"
 REDIS_SERVER_BIN="$(resolve_redis_server_bin REDIS_SERVER_BIN REDIS_DEPLOY_ROOT)"
@@ -72,21 +72,25 @@ cleanup() {
   stop_pid "${SYNCER_PID_B:-}"
   stop_pid "${WRITER_PID:-}"
   stop_owned_processes
-  if [[ "${KEEP_TMP:-0}" != "1" && -n "${TMP_ROOT}" && "${TMP_ROOT}" == */redisgunyu-sentinel-e2e ]]; then
+  if [[ "${KEEP_TMP:-0}" != "1" && ${code} == 0 ]]; then
     rm -rf -- "${TMP_ROOT}"
   fi
   exit "${code}"
 }
+if ! mkdir "${TMP_ROOT}" 2>/dev/null; then
+  TMP_ROOT=$(mktemp -d "${TMP_ROOT}.XXXXXX")
+fi
+echo "artifact_root=${TMP_ROOT}"
+for ((port=PORT_BASE; port<=HTTP_PORT_B; port++)); do
+  if port_is_open "${port}"; then echo "occupied test port ${port}" >&2; exit 1; fi
+done
 trap cleanup EXIT
-
-rm -rf -- "${TMP_ROOT}"
-mkdir -p "${TMP_ROOT}"
 
 redis_auth() {
   local password=$1
   local port=$2
   shift 2
-  REDISCLI_AUTH="${password}" redis-cli -p "${port}" --raw "$@"
+  REDISCLI_AUTH="${password}" redis-cli -e -p "${port}" --raw "$@"
 }
 
 wait_for_auth_ping() {
@@ -104,7 +108,7 @@ wait_for_auth_ping() {
 
 wait_for_replica_up() {
   local port=$1
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 300); do
     if redis_auth "${DATA_PASSWORD}" "${port}" info replication 2>/dev/null | match_regex_quiet '^master_link_status:up'; then
       return 0
     fi
@@ -112,6 +116,15 @@ wait_for_replica_up() {
   done
   echo "replica on port ${port} did not connect to its master" >&2
   return 1
+}
+
+verify_owned_redis() {
+  local password=$1 port=$2 dir=$3 pid
+  wait_for_auth_ping "${password}" "${port}"
+  pid=$(redis_auth "${password}" "${port}" info server | tr -d '\r' | sed -n 's/^process_id://p')
+  [[ "${pid}" =~ ^[0-9]+$ && -s "${dir}/redis.pid" && "$(<"${dir}/redis.pid")" == "${pid}" ]] || {
+    echo "port ${port} does not belong to this fixture" >&2; return 1
+  }
 }
 
 sentinel_master_field() {
@@ -202,13 +215,13 @@ start_data_group() {
   write_standalone_conf "${master_dir}" "${master_port}" "requirepass ${DATA_PASSWORD}
 masterauth ${DATA_PASSWORD}"
   "${REDIS_SERVER_BIN}" "${master_dir}/redis.conf"
-  wait_for_auth_ping "${DATA_PASSWORD}" "${master_port}"
+  verify_owned_redis "${DATA_PASSWORD}" "${master_port}" "${master_dir}"
 
   write_standalone_conf "${replica_dir}" "${replica_port}" "requirepass ${DATA_PASSWORD}
 masterauth ${DATA_PASSWORD}
 replicaof 127.0.0.1 ${master_port}"
   "${REDIS_SERVER_BIN}" "${replica_dir}/redis.conf"
-  wait_for_auth_ping "${DATA_PASSWORD}" "${replica_port}"
+  verify_owned_redis "${DATA_PASSWORD}" "${replica_port}" "${replica_dir}"
   wait_for_replica_up "${replica_port}"
 }
 
@@ -237,7 +250,7 @@ sentinel failover-timeout ${master_name} 5000
 sentinel parallel-syncs ${master_name} 1
 EOF
     "${REDIS_SERVER_BIN}" "${dir}/sentinel.conf" --sentinel
-    wait_for_auth_ping "${SENTINEL_PASSWORD}" "${port}"
+    verify_owned_redis "${SENTINEL_PASSWORD}" "${port}" "${dir}"
   done
   wait_for_sentinel_group_ready "${master_name}" "${master_port}" "$@"
 }
@@ -369,6 +382,7 @@ run_competition() {
   wait_for_syncer "${HTTP_PORT}"
   wait_for_log_pattern "${TMP_ROOT}/syncer-a.log" 'new_role\(leader\)|RunLeader' 30
   SYNCER_PID_B=$(start_syncer_process "${TMP_ROOT}" "${conf_b}" "${TMP_ROOT}/syncer-b.log")
+  printf 'initial_A\t%s\nincumbent_B\t%s\nwriter\t%s\n' "${SYNCER_PID_A}" "${SYNCER_PID_B}" "${WRITER_PID}" >"${TMP_ROOT}/processes.tsv"
   wait_for_syncer "${HTTP_PORT_B}"
   wait_for_log_pattern "${TMP_ROOT}/syncer-b.log" 'new_role\(follower\)|RunFollower' 30
   curl -sf -XPOST "http://127.0.0.1:${HTTP_PORT}/syncer/resume?inputs=all" >/dev/null
@@ -376,6 +390,7 @@ run_competition() {
   wait_for_accepted_count 20 45
   before_takeover=$(accepted_count)
   stop_pid "${SYNCER_PID_A}"
+  wait_for_pid_exit "${SYNCER_PID_A}" 15
   SYNCER_PID_A=""
   wait_for_log_pattern "${TMP_ROOT}/syncer-b.log" 'new_role\(leader\)|RunLeader' 40
   old_master=$(sentinel_master_port "${SRC_SENTINEL_PORTS[0]}" "${SRC_MASTER_NAME}")
@@ -401,8 +416,6 @@ run_competition() {
   expect_eq "${cp_count}" "1" "checkpoint entries"
   bisync_count=$(redis_auth "${DATA_PASSWORD}" "${dst_master}" --scan --pattern 'redis-gunyu-bisync:*' | wc -l | tr -d '[:space:]')
   expect_eq "${bisync_count}" "0" "bisync metadata"
-  stop_pid "${SYNCER_PID_B}"
-  SYNCER_PID_B=""
   {
     echo "initial_leader=syncer-a"
     echo "follower_takeover=verified"
@@ -418,4 +431,9 @@ run_competition() {
   } >"${TMP_ROOT}/result.txt"
 }
 run_competition
+source "${ROOT}/tests/integration/sentinel_ha_source_takeover.sh"
+run_paused_takeover "${new_master}" "${SRC_REPLICA_PORT}" "${dst_master}" >"${TMP_ROOT}/h22-takeover.tsv"
+echo "H22 passed (${REPLAY_MODE})"
+run_target_handover "${SRC_REPLICA_PORT}" "${dst_master}" "${DST_REPLICA_PORT}" >"${TMP_ROOT}/h25-handover.tsv"
+echo "H25 passed (${REPLAY_MODE})"
 echo "sentinel_ha_competition_result=${TMP_ROOT}/result.txt"

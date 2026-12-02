@@ -97,6 +97,9 @@ The selected runtime state is retained when a syncer is recreated by
 running. In HA mode, resume the inputs on each GunYu process that should be
 allowed to replicate; a follower can be paused or running while it waits for
 leadership. A later leader handover preserves that process-local state.
+If a paused input becomes leader, it waits for an explicit `resume`.
+The former leader retries the replica handshake for that input while other
+inputs continue synchronizing in their existing roles.
 
 `initialPaused` affects only newly initialized inputs. If it is omitted or
 `false`, GunYu retains the default behavior and starts synchronization
@@ -185,6 +188,12 @@ curl -XPOST 'http://http_server:port/syncer/fullsync?inputs=inputs&flushdb=yes'
 URL, query parameters:
 - inputs: The source Redis IP and port that need to be fully synchronized. If all source nodes need to be fully synchronized, write "inputs=all". If there are multiple source IP+port, separate them with commas. The specific IP+port can be obtained through the `http://http_server:port/syncer/status` API.
 - flushdb: Whether to execute flushdb before the full sync.
+
+In a GunYu HA deployment, either the leader or the follower for a running input can receive its full sync request. The request applies only to the selected inputs. Other inputs continue syncing in their existing roles. HTTP 200 indicates that the request succeeded. Business data converges as RDB and incremental replay proceed.
+
+An elected leader can also accept the request while it is still paused after a cold start with `initialPaused`, including when a peer is online. Before its first replication session, it reads the selected source's replication IDs to clear the matching local history and target checkpoints. The input stays paused until an explicit `resume` starts the new full sync. If local history reset fails, the request returns HTTP 500 and the affected input stays paused for retry.
+
+Full sync temporarily pauses the selected inputs. Checkpoint cleanup removes earlier copies and superseded aliases before the recovery-selected DB or slot. After an interruption, a cold restart sees the original confirmed history or the completed reset. A cleanup failure returns HTTP 500. If no deletion could have occurred and no flush was requested, previously running inputs resume. Partial deletion, a lost deletion reply, or a failed request that included a flush keeps the selected inputs paused. Retry full sync to finish and restore the prior running state. Inputs already paused by the operator stay paused.
 
 When flushdb=yes, if only some of the source nodes are being fully synchronized, you need to ensure that the slots of the source and target Redis can correspond one-to-one, otherwise please fully synchronize all the source nodes (inputs=all).
 

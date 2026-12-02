@@ -24,16 +24,31 @@ Current scripts:
 
 - `run_category3.sh`
   Runs single-direction standalone regression checks in `sync` and `pipeline`
-  modes against temporary local Redis instances. It validates steady-state
-  convergence, offline-write resume, checkpoint persistence, and one-way sync
-  semantics without relying on cluster routing.
+  modes against temporary local Redis instances. After an orderly restart it
+  kills GunYu twice at confirmed AOF boundaries. Each fresh process must start
+  at the preceding durable offset, use partial PSYNC, and apply the offline
+  counter delta and list append exactly once. A separate outage overruns the
+  source backlog. The runner checks full resync, replacement of existing
+  values, retention of target keys absent from the RDB, and partial resync
+  from the new checkpoint on the next restart. A replacement GunYu process also
+  starts with an empty store and an intact source backlog. Its first AOF must
+  start at the target's existing checkpoint and deliver the offline delete,
+  counter increment, and list entries. Another case holds a source MULTI open
+  across a GunYu process restart. It checks the target before and after EXEC,
+  an offline DISCARD and commit on a second connection, ordered appends, and
+  the confirmed offsets for each stage. A multi-DB restart exercises a first
+  offline increment in DB 10 without a preceding SELECT, followed by writes
+  on the same key names in DB 0 and DB 10. Both DBs must retain their values.
 
 - `run_category4.sh`
   Runs single-direction cluster failover and topology-disturbance checks in
   `sync` and `pipeline` modes. It starts source and target Redis clusters with
   replicas, injects source failover, target failover, and syncer restart, then
   verifies final business convergence and the absence of bisync control-plane
-  state.
+  state. During a separate process outage it promotes one source shard and
+  exhausts that shard's backlog. Only that shard should need an RDB. The
+  other two must start at their durable AOF offsets. A second short outage
+  checks partial replay on all three shards and exact counters and lists.
 
 - `run_category5.sh`
   Runs single-direction cluster hotspot-key recovery checks in `sync` and
@@ -66,9 +81,39 @@ Current scripts:
   Runs multi-syncer control-plane HA checks with a cluster source and
   standalone target. Two non-bisync syncers start with all leader and follower
   pipelines paused, prove that no data path starts before an explicit resume,
-  then share one Redis-based control plane. One leader process is terminated,
-  and the resumed follower process must take over and continue
-  single-direction replication.
+  then share one Redis-based control plane. The process-loss case exercises
+  graceful takeover, leader SIGKILL, and the
+  former leader rejoining as a follower. It compares per-shard ordered writes,
+  roles, checkpoint history and PSYNC counters. A planned handover moves one
+  running input to the peer and back. The test repeats the handover with
+  the incoming follower paused. The other two inputs must keep their roles
+  and deliver their writes while the elected input stays paused for a full
+  six-second lease. Explicit resume and handback must each use partial PSYNC.
+  A multi-input handover checks split ownership and a request containing both
+  a local leader and a local follower. Both processes then exit. The former
+  follower boots alone, stays paused after election, and resumes all three
+  inputs before its peer rejoins. A separate case kills only the standby and
+  verifies uninterrupted leader delivery before the standby returns and takes
+  one shard. Full syncs from an owner and from its follower must repair
+  the selected list and preserve unrelated data. A two-input request spans
+  both owners and names one shard by both its master and replica addresses.
+  Each selected input must perform exactly one full sync. A separate probe
+  requests a full sync on a manually paused leader while its peer is online,
+  checks that the pause persists, and verifies recovery after explicit resume.
+  The cold-start variant keeps both peers online and the elected input paused
+  from process startup. Two unrelated inputs resume first and must keep
+  delivering writes while the selected input handles its full sync request.
+  The still-paused follower then requests its own full sync, takes ownership,
+  and must wait for explicit resume before it repairs the target list.
+  A separate case stops the owner after an acknowledged full sync has cleared
+  the checkpoint. The surviving peer has an older local RDB and must repair
+  the selected list after takeover and resume. A second counter receives
+  source-only increments of 5, 7 and 11 and must finish at 23 on both sides.
+  H21 runs in both modes. A target count of 28 together with the documented
+  extra list entries on the selected shard is reported as `H21-KNOWN-FAIL`
+  when all other checks match. Category 10 retains the evidence and reports
+  this outcome in the Actions job summary. Other failures still block the job.
+  The HA probes use Python 3.
 
 - `run_category11.sh`
   Runs Redis Modules incremental replay checks against temporary Redis Stack

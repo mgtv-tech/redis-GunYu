@@ -150,28 +150,27 @@ func handleClient(clientConn net.Conn, cfg proxyConfig, seed int64) {
 	}
 
 	var once sync.Once
-	closeBoth := func() {
+	stop := func(err error) {
 		once.Do(func() {
 			_ = clientConn.Close()
 			_ = upstreamConn.Close()
+			if err != nil && !errors.Is(err, io.EOF) && !isClosedConn(err) {
+				log.Printf("proxy %s -> %s stopped with error: %v", cfg.listen, cfg.upstream, err)
+			}
 		})
 	}
 
-	errCh := make(chan error, 2)
+	requestDone := make(chan struct{})
 	go func() {
-		errCh <- copyRawWithDelay(upstreamConn, clientConn, sampler)
-	}()
-	go func() {
-		errCh <- copyRedisReplies(clientConn, upstreamConn, sampler, cfg.rewrite)
+		defer close(requestDone)
+		// A client FIN ends requests. Redis can still send its final reply.
+		if err := copyRawWithDelay(upstreamConn, clientConn, sampler); err != io.EOF {
+			stop(err)
+		}
 	}()
 
-	err = <-errCh
-	closeBoth()
-	<-errCh
-
-	if err != nil && !errors.Is(err, io.EOF) && !isClosedConn(err) {
-		log.Printf("proxy %s -> %s stopped with error: %v", cfg.listen, cfg.upstream, err)
-	}
+	stop(copyRedisReplies(clientConn, upstreamConn, sampler, cfg.rewrite))
+	<-requestDone
 }
 
 func copyRawWithDelay(dst net.Conn, src net.Conn, sampler *delaySampler) error {
@@ -188,7 +187,9 @@ func copyRawWithDelay(dst net.Conn, src net.Conn, sampler *delaySampler) error {
 		}
 		if err != nil {
 			if err == io.EOF {
-				closeWrite(dst)
+				if closeErr := closeWrite(dst); closeErr != nil {
+					return closeErr
+				}
 			}
 			return err
 		}
@@ -545,13 +546,14 @@ func writeAll(w io.Writer, buf []byte) error {
 	return nil
 }
 
-func closeWrite(conn net.Conn) {
+func closeWrite(conn net.Conn) error {
 	type closeWriter interface {
 		CloseWrite() error
 	}
 	if cw, ok := conn.(closeWriter); ok {
-		_ = cw.CloseWrite()
+		return cw.CloseWrite()
 	}
+	return nil
 }
 
 func isClosedConn(err error) bool {

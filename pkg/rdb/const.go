@@ -46,9 +46,13 @@ const (
 	RdbTypeQuicklist2       = 18
 	RDBTypeStreamListPacks2 = 19 // stream
 
-	RdbTypeSetListpack      = 20
-	RdbTypeStreamListPacks3 = 21 // RDB_TYPE_STREAM_LISTPACKS_3
-	RdbTypeStreamListPacks4 = 26 // RDB_TYPE_STREAM_LISTPACKS_4, stream with IDMP support
+	RdbTypeSetListpack         = 20
+	RdbTypeStreamListPacks3    = 21 // RDB_TYPE_STREAM_LISTPACKS_3
+	RdbTypeHashMetadataPreGA   = 22
+	RdbTypeHashListpackExPreGA = 23
+	RdbTypeHashMetadata        = 24
+	RdbTypeHashListpackEx      = 25
+	RdbTypeStreamListPacks4    = 26 // RDB_TYPE_STREAM_LISTPACKS_4, stream with IDMP support
 
 	RdbFlagSlotInfo  = 0xf4 // Redis 8 cluster slot metadata
 	RdbTypeFunction2 = 0xf5

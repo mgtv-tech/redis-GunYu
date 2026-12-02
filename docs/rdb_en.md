@@ -47,6 +47,15 @@ load:
       prefixKeyBlacklist: test_ignore
 ```
 
+### Hash field expiration
+
+Full synchronization and RDB load preserve per-field expiration in both the
+compact listpack and hash-table encodings. The target must be Redis 7.4 or
+newer. GunYu uses native `RESTORE` when possible and otherwise replays
+`HSET` with absolute `HPEXPIREAT` deadlines. The key TTL is preserved
+separately. Replay stops with an explicit error at a hash with field expiration
+when the target version is older.
+
 ### Redis Modules RDB Boundary
 
 RDB load replays Redis module keyspace data types through opaque `RESTORE`; it does not parse module internals. The target Redis must load compatible modules, and `replay.replayRdbEnableRestore: true` must stay enabled.

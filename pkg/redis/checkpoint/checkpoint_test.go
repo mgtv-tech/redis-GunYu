@@ -59,6 +59,14 @@ func (c *checkpointStubClient) Do(cmd string, args ...interface{}) (interface{},
 			hash[field] = value
 		}
 		return int64(1), nil
+	case "hget":
+		key := args[0].(string)
+		field := args[1].(string)
+		value, ok := c.hashes[c.selectedDB][key][field]
+		if !ok {
+			return nil, nil
+		}
+		return []byte(value), nil
 	case "hgetall":
 		if len(args) != 1 {
 			return nil, fmt.Errorf("invalid hgetall args: %v", args)
@@ -124,6 +132,52 @@ func (c *checkpointStubClient) NewBatcher(bool) rediscommon.CmdBatcher { return 
 func (c *checkpointStubClient) NewTxnBatcher() rediscommon.CmdBatcher { return nil }
 
 func (c *checkpointStubClient) IterateNodes(func(string, interface{}, error), string, ...interface{}) {
+}
+
+func TestGetCheckpointHashRejectsMissingCurrentRunID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []string
+	}{
+		{"nil slice", nil},
+		{"empty slice", []string{}},
+		{"empty current ID with previous ID", []string{"", "previous"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := newCheckpointStubClient()
+			cli.selectedDB = 1
+			name, id, err := GetCheckpointHash(cli, tc.ids)
+			require.Error(t, err)
+			require.Empty(t, name)
+			require.Empty(t, id)
+			require.Equal(t, uint32(1), cli.selectedDB, "invalid input must be rejected before SELECT")
+		})
+	}
+}
+
+func TestGetCheckpointHashLookup(t *testing.T) {
+	cli := newCheckpointStubClient()
+	require.NoError(t, SetCheckpointHash(cli, "current", "current-cp"))
+	require.NoError(t, SetCheckpointHash(cli, "previous", "previous-cp"))
+	for _, tc := range []struct {
+		name     string
+		ids      []string
+		wantName string
+		wantID   string
+	}{
+		{"single ID missing", []string{"missing"}, "", ""},
+		{"both IDs missing", []string{"missing", "also-missing"}, "", ""},
+		{"single ID found", []string{"current"}, "current-cp", "current"},
+		{"prefer current", []string{"current", "previous"}, "current-cp", "current"},
+		{"fall back to previous", []string{"missing", "previous"}, "previous-cp", "previous"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name, id, err := GetCheckpointHash(cli, tc.ids)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantName, name)
+			require.Equal(t, tc.wantID, id)
+		})
+	}
 }
 
 func TestGetCheckpointSet(t *testing.T) {

@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/exp/slices"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -83,42 +82,28 @@ func (rl *ReplicaLeader) handleError(stream pb.ApiService_SyncServer, err error,
 	return err
 }
 
-func (rl *ReplicaLeader) selfInspection(stream pb.ApiService_SyncServer) error {
+func (rl *ReplicaLeader) Handle(wait usync.WaitCloser, req *pb.SyncRequest, stream pb.ApiService_SyncServer) error {
 	if !rl.start.Load() {
 		return fmt.Errorf("replica is not running")
 	}
 
-	// self inspection
-	//
-	// fault -> error -> failure
-	runIds := rl.input.RunIds()
-	if len(runIds) == 0 {
-		err := errors.Join(ErrRestart, fmt.Errorf("no input ids"))
-		return rl.handleError(stream, err, pb.SyncResponse_FAILURE, "internal error", "")
-	}
-
-	// check channel run id
-	channelRunId := rl.channel.RunId()
-	if !slices.Contains(runIds, channelRunId) || runIds[0] != channelRunId {
-		rl.logger.Warnf("leader has not a proper run id, wait a moment : %v, %s", runIds, channelRunId)
-		//err := errors.Join(ErrRestart, fmt.Errorf("channel run id is stale : input_run_ids(%v), channel_run_id(%s)", runIds, channelRunId))
-		return rl.handleError(stream, nil, pb.SyncResponse_CLEAR, "wait a moment", "")
-	}
-	return nil
-}
-
-func (rl *ReplicaLeader) Handle(wait usync.WaitCloser, req *pb.SyncRequest, stream pb.ApiService_SyncServer) error {
-	err := rl.selfInspection(stream)
+	inputRunIds := rl.input.RunIds()
+	sp, err := rl.channel.StartPoint(nil)
 	if err != nil {
-		return err
+		return rl.handleError(stream, err, pb.SyncResponse_FAULT, "read leader start point", "")
+	}
+	// A follower can connect after election but before PSYNC has bound the
+	// channel to the current input. FAILURE restarts all syncers and gives up
+	// leadership. End just this RPC so the follower retries its handshake.
+	if len(inputRunIds) == 0 || sp.RunId == "" || sp.RunId == "?" || inputRunIds[0] != sp.RunId {
+		return stream.Send(&pb.SyncResponse{
+			Code: pb.SyncResponse_ERROR,
+			Meta: &pb.SyncResponse_Meta{Msg: "leader replication ID is not ready"},
+		})
 	}
 
 	followerRunId := req.GetNode().GetRunId()
 	followerOffset := req.GetOffset()
-	inputRunIds := rl.input.RunIds()
-
-	// 1. protoHandShake : send run id to follower
-	sp, _ := rl.channel.StartPoint(nil)
 	if followerRunId == "" || followerRunId == "?" {
 		err := stream.Send(&pb.SyncResponse{
 			Code: pb.SyncResponse_META, Meta: &pb.SyncResponse_Meta{RunId: sp.RunId},
@@ -272,8 +257,6 @@ func (rf *ReplicaFollower) Run() error {
 
 	state := 1
 	var leaderSp, followerSp StartPoint
-	var stream pb.ApiService_SyncClient
-	var resp *pb.SyncResponse
 	rf.wait.WgAdd(1)
 	defer rf.wait.WgDone()
 
@@ -283,29 +266,16 @@ func (rf *ReplicaFollower) Run() error {
 			leaderSp, err = rf.protoHandShake(cli)
 		case 2: // prepare
 			followerSp, err = rf.preSync(leaderSp)
-		case 3: // meta sync
-			stream, resp, err = rf.metaSync(followerSp, cli)
-			if err == nil {
-				if resp.GetMeta().GetAof() {
-					state = 5
-				} else {
-					state = 4
-				}
-				continue
-			}
-		case 4: // rdb
-			err = rf.rdbSync(followerSp, stream, resp)
-			if err == nil {
+		case 3: // transfer from the negotiated position
+			var receivedRdb bool
+			receivedRdb, err = rf.syncData(followerSp, cli)
+			if err == nil && receivedRdb {
 				followerSp, err = rf.channel.StartPoint([]string{leaderSp.RunId})
 				if err != nil {
-					err = errors.Join(ErrRestart, fmt.Errorf("channel.StartPoint error : runId(%s), error(%v)", leaderSp.RunId, err))
-					return err
+					return errors.Join(ErrRestart, fmt.Errorf("channel.StartPoint error : runId(%s), error(%w)", leaderSp.RunId, err))
 				}
-				state = 3 // meta sync
-				continue
+				continue // request AOF after the complete RDB
 			}
-		case 5: // aof
-			err = rf.aofSync(followerSp, stream, resp)
 		default:
 			state = 1
 			rf.wait.Sleep(3 * time.Second) // sleep and try again
@@ -424,25 +394,35 @@ func (rf *ReplicaFollower) preSync(leaderSp StartPoint) (sp StartPoint, err erro
 	return
 }
 
-func (rf *ReplicaFollower) metaSync(sp StartPoint, cli pb.ApiServiceClient) (pb.ApiService_SyncClient, *pb.SyncResponse, error) {
-	stream, err := cli.Sync(rf.wait.Context(), &pb.SyncRequest{
+func (rf *ReplicaFollower) syncData(sp StartPoint, cli pb.ApiServiceClient) (receivedRdb bool, err error) {
+	// Release this stream also when the local writer fails before the leader finishes sending.
+	ctx, cancel := context.WithCancel(rf.wait.Context())
+	defer cancel()
+	stream, err := cli.Sync(ctx, &pb.SyncRequest{
 		Node:   &pb.Node{RunId: sp.RunId, Address: rf.inputAddress},
 		Offset: sp.Offset,
 	})
 	if err = rf.handleResp(err, nil, sp.RunId); err != nil {
-		return nil, nil, err
+		return false, err
 	}
 	resp, err := stream.Recv()
 	if err = rf.handleResp(err, resp); err != nil {
-		return nil, nil, err
+		return false, err
 	}
-	return stream, resp, nil
+	if resp.GetMeta().GetAof() {
+		return false, rf.aofSync(sp, stream, resp)
+	}
+	return true, rf.rdbSync(sp, stream, resp)
 }
 
 func (rf *ReplicaFollower) rdbSync(followerSp StartPoint, stream pb.ApiService_SyncClient, resp *pb.SyncResponse) error {
 	isAof := resp.GetMeta().GetAof()
 	if isAof {
 		return nil
+	}
+	rdbSize := resp.GetSize()
+	if rdbSize < 0 {
+		return fmt.Errorf("invalid RDB size %d", rdbSize)
 	}
 	left := resp.GetOffset()
 	if err := rf.channel.DelRunId(followerSp.RunId); err != nil {
@@ -454,51 +434,63 @@ func (rf *ReplicaFollower) rdbSync(followerSp StartPoint, stream pb.ApiService_S
 	}
 
 	rf.logger.Infof("start to sync rdb from leader : offset(%d), size(%d)", resp.GetOffset(), resp.GetSize())
-	rdbSize := resp.GetSize()
-	rdbWait := usync.NewWaitCloserFromParent(rf.wait, nil)
-	piper, pipew := pipe.NewSize(1024 * 1024 * 1)
-	reader := bufio.NewReaderSize(piper, 1024*64)
+	// Let the channel writer read the stream itself. A separate receive loop
+	// used to cancel Wait on short input, then Close marked the partial RDB
+	// successful before the writer ever saw the transport error.
+	reader := &replicaRdbReader{follower: rf, stream: stream, remaining: rdbSize, offset: left}
 	writer, err := rf.channel.NewRdbWriter(reader, left, rdbSize)
 	if err != nil {
 		return err
 	}
-
-	syncOffset := resp.GetOffset()
-	rdbWait.WgAdd(1)
-	usync.SafeGo(func() { // sync from leader
-		defer rdbWait.WgDone()
-		for !rdbWait.IsClosed() && rdbSize > 0 {
-			resp, err = stream.Recv()
-			if err = rf.handleResp(err, resp); err != nil {
-				if errors.Is(err, io.EOF) && rdbSize == 0 {
-					return
-				}
-				rdbWait.Close(err)
-				return
-			}
-			chunk := resp.GetData()
-			size := resp.GetSize()
-			if size > 0 {
-				_, err = pipew.Write(chunk[:size])
-				if err != nil {
-					rdbWait.Close(err)
-					return
-				}
-				rdbSize -= int64(size)
-				followerRecvData.Add(float64(size), rf.inputAddress)
-				syncOffset += size
-				followerOffsetGauge.Set(float64(syncOffset), rf.inputAddress)
-			}
-		}
-	}, func(i interface{}) { rdbWait.Close(fmt.Errorf("panic: %v", i)) })
-
-	// rdb writer
 	writer.Start()
-	rdbWait.Close(writer.Wait(rdbWait.Context()))
-	writer.Close()
-	rdbWait.WgWait()
-	piper.Close()
-	return rdbWait.Error()
+	err = writer.Wait(rf.wait.Context())
+	closeErr := writer.Close()
+	if ctxErr := rf.wait.Context().Err(); ctxErr != nil {
+		// A concurrent Close may already own finalization. Wait for its
+		// cleanup before exposing this channel to the next recovery attempt.
+		return errors.Join(err, closeErr, ctxErr, writer.Wait(context.Background()))
+	}
+	return errors.Join(err, closeErr)
+}
+
+// replicaRdbReader adapts replication frames to the byte stream consumed by
+// both RDB writers. A frame may span several reads from the writer.
+type replicaRdbReader struct {
+	follower  *ReplicaFollower
+	stream    pb.ApiService_SyncClient
+	remaining int64
+	offset    int64
+	pending   []byte
+}
+
+func (r *replicaRdbReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for len(r.pending) == 0 {
+		if r.remaining == 0 {
+			return 0, io.EOF
+		}
+		resp, err := r.stream.Recv()
+		if err = r.follower.handleResp(err, resp); err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		size := resp.GetSize()
+		if size < 0 || size > int64(len(resp.GetData())) || size > r.remaining {
+			return 0, fmt.Errorf("invalid RDB frame size %d (payload %d, remaining %d)", size, len(resp.GetData()), r.remaining)
+		}
+		r.pending = resp.GetData()[:size]
+		r.remaining -= size
+		r.offset += size
+		followerRecvData.Add(float64(size), r.follower.inputAddress)
+		followerOffsetGauge.Set(float64(r.offset), r.follower.inputAddress)
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
 }
 
 func (rf *ReplicaFollower) aofSync(followerSp StartPoint, stream pb.ApiService_SyncClient, resp *pb.SyncResponse) error {

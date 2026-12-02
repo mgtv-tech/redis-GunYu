@@ -41,11 +41,7 @@
 - `pipeline` 回放模式
 - 目标端 `MOVED` / `ASK` 重定向下的 replay unit 级重试
 
-当前实现采用真实 `MULTI/EXEC` 事务包装 replay unit，在事务内同时写入：
-
-- 短生命周期 marker，用于反向链路识别镜像事务
-- 业务命令
-- bisync 恢复元数据
+AOF 回放先在目标槽写入待确认单元，再以原生 Redis 事务发送镜像 marker 和业务命令。逐项确认 EXEC 成功后发布恢复元数据。待确认记录会阻止自动恢复。RDB 完成边界由根断点记录。
 
 设计选型说明见 [bisync_scheme_selection.md](./bisync_scheme_selection.md)，实现细节见 [bisync_scheme1_impl.md](./bisync_scheme1_impl.md)，checkpoint key 说明见 [checkpoint_zh.md](./checkpoint_zh.md)。英文版文档见 [bisync_en.md](./bisync_en.md)、[bisync_scheme_selection_en.md](./bisync_scheme_selection_en.md)、[bisync_scheme1_impl_en.md](./bisync_scheme1_impl_en.md)。
 
@@ -92,7 +88,7 @@ output:
 | `bisyncEnabled` | `true` | bisync 唯一显式开关，默认是 `false` |
 | `replayTransaction` | `true` | 建议保持开启；它不是 bisync 开关，但普通回放仍会使用该配置 |
 | `mode` | `sync` / `pipeline` | AOF 回放执行语义；非 bisync 下 `pipeline` 等价于旧 pipeline |
-| `resumeFromBreakPoint` | `true` | 建议开启断点续传 |
+| `resumeFromBreakPoint` | `true` | bisync 会持久化 RDB 边界和回放元数据，即使关闭普通断点选项也需要这些信息。 |
 | `keyExists` | `replace` / `ignore` / `error` | RDB 全量同步时目标 key 已存在的处理策略 |
 
 `mode` 的含义：
@@ -130,6 +126,7 @@ output:
 
 - `redis-gunyu-checkpoint-bisync:<id>`
 - `redis-gunyu-checkpoint-bisync:<id>:frontier`
+- `redis-gunyu-bisync:<checkpointName>:frontier:{slotTag}`
 - `redis-gunyu-bisync:<checkpointName>:marker:{slotTag}`
 - `redis-gunyu-bisync:<checkpointName>:latest:{slotTag}`
 - `redis-gunyu-bisync:<checkpointName>:commit:{slotTag}:<unitSeq>`
@@ -201,6 +198,10 @@ cluster 模式下，单个 replay unit 必须绑定到一个 slot。跨 slot 的
 
    这意味着在极端故障、异常退出或恢复窗口内，`pipeline` 模式不能承诺严格数据一致性；如果业务不能接受这类风险，应使用 `sync` 模式，或在上线前准备额外的对账与回补方案。
 
+   slot-local GC frontier 修复的是另一类故障：某个 cluster shard 上的 journal
+   删除已经幸存，而另一个 shard 上唯一的 frontier 副本回退。它不消除真实
+   journal gap 后的重放，也不会把 Redis 异步 failover 变成强一致。
+
 3. RDB 路径不提供 key 级 authoritative 恢复点
 
    RDB bisync 路径用于回环抑制和全量回放，但 authoritative 恢复仍以整份 RDB 完成后的 checkpoint barrier 为准。
@@ -257,13 +258,12 @@ bisync 会把源端复制流切成 replay unit：
 - 源端事务：整个 `MULTI ... EXEC` 一个 replay unit
 - RDB entry：按 key 或 split key 生成 replay unit
 
-在目标 Redis 上，每个 replay unit 会以真实事务提交：
+AOF 业务事务在目标 Redis 上按以下顺序执行。
 
 ```redis
 MULTI
 SET redis-gunyu-bisync:<checkpointName>:marker:{slotTag} <marker> PX <ttl>
 ... business commands ...
-HSET/ZADD ... bisync metadata ...
 EXEC
 ```
 
@@ -281,6 +281,7 @@ bisync 仍然以 source `runId + offset` 作为复制流恢复轴，但恢复元
 | --- | --- |
 | `redis-gunyu-checkpoint-bisync:<id>` | bisync namespace root |
 | `redis-gunyu-checkpoint-bisync:<id>:frontier` | `pipeline` 模式的全局连续恢复点 |
+| `redis-gunyu-bisync:<checkpointName>:frontier:{slotTag}` | 用于约束 journal GC 的 slot-local 全局连续 frontier 事务副本 |
 | `redis-gunyu-bisync:<checkpointName>:marker:{slotTag}` | 镜像事务抑制 marker |
 | `redis-gunyu-bisync:<checkpointName>:latest:{slotTag}` | `sync` 模式 slot-local 恢复点 |
 | `redis-gunyu-bisync:<checkpointName>:commit:{slotTag}:<unitSeq>` | `pipeline` 模式提交 journal |
@@ -289,6 +290,12 @@ bisync 仍然以 source `runId + offset` 作为复制流恢复轴，但恢复元
 | `redis-gunyu-checkpoint-hash` | source runId 到 checkpoint namespace 的映射 |
 
 这些 key 属于 GunYu 控制面，不应由业务读写、迁移或清理。
+
+完整 RDB 成功后，第一条增量 journal 的序号从 1 开始。启动恢复与模式迁移先确定这次 RDB 所属的代次，再从该代已有的连续 frontier 接续 journal，遇到缺号即停止。PSYNC 切换复制 ID 会保留原有进度。旧 namespace 可直接读取；开始产生新代次后，旧版读者无法按代次恢复。
+
+GC 按 slot 分组，最多同时发送 64 笔事务。每个 slot 通过 `EVAL` 先写 fence，成功后再删除 journal 和索引成员。Redis 7 及以上在删除前检查 `ZREM` 权限。恢复时会复查 journal 是否仍然缺失，再清理残留索引。目标端的 GunYu ACL 需要允许 `EVAL`、`HSET`、`DEL`、`ZREM` 和 `EXISTS`。
+
+反向解析在业务 key 过滤前识别镜像 marker。Redis 惰性过期可能使事务以删除旧 marker 的单键 `DEL` 或 `UNLINK` 开头，紧随其后的同键 marker `SET` 仍能抑制镜像事务中的业务写入。其余控制写只有在全部命令的全部 key 都属于内部命名空间时才被抑制，包括复制流中省略事务边界的单条删除。
 
 ## 9. 已覆盖和已有测试记录
 
@@ -304,6 +311,7 @@ bisync 仍然以 source `runId + offset` 作为复制流恢复轴，但恢复元
 - strict routing 和 `COMMAND GETKEYS` fallback
 - filtered transaction projection
 - frontier rebuild
+- slot-local GC frontier 原子清理与 global frontier 回退恢复
 - checkpoint namespace 迁移
 - cluster 恢复扫描全 slot
 - `CanTransaction=false` 时 bisync 仍保持启用
@@ -365,3 +373,7 @@ SOAK_TIER=2h SCENARIOS=sync,pipeline KEEP_TMP=1 bash ./tests/bisync/run_category
 - 不存在异常残留的 commit journal 堆积
 - 未出现持续增长的 goroutine、RSS、storer 目录或 Redis memory 异常
 - 业务命令不包含未验证的不支持命令
+
+Redis 7.4.1 仍是 qualified baseline。Redis 8 当前只能表述为 core
+compatibility 已验证；在 2h/4h/6h 长稳和发布 benchmark 门禁完成并保留报告前，
+不能描述为 durability-qualified。

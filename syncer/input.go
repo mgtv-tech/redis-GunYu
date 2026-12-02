@@ -222,7 +222,10 @@ func (ri *RedisInput) syncMeta(ctx context.Context, redisCli *redis.StandaloneRe
 		// 2. output.offset < channel.left and channel.hasRdb :
 		// outSp not in locSp :
 		// 3. channel.right < output.offset :
-		if ri.channel.IsValidOffset(Offset{RunId: locSp.RunId, Offset: outSp.Offset}) {
+		// PSYNC on the current local history cannot validate an output offset
+		// on replid2. Let the source check its divergence boundary first.
+		if (outSp.RunId == id1 || outSp.RunId == locSp.RunId) &&
+			ri.channel.IsValidOffset(Offset{RunId: locSp.RunId, Offset: outSp.Offset}) {
 			sOffset, isFullSync, rdbSize, err = ri.pSync(redisCli, locSp.ToOffset())
 			if err != nil {
 				return

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -101,5 +102,43 @@ func TestSendPSyncSkipsHeartbeatBeforeReply(t *testing.T) {
 	}
 	if info.Size != 5 {
 		t.Fatalf("unexpected rdb size: got %d want %d", info.Size, 5)
+	}
+}
+
+func TestPSyncResumeOffsetAndRunID(t *testing.T) {
+	tests := []struct {
+		reply   string
+		runID   string
+		offset  int64
+		wantErr bool
+	}{
+		{reply: "CONTINUE", runID: "old", offset: 41},
+		{reply: "CONTINUE new", runID: "new", offset: 41},
+		{reply: "FULLRESYNC new x", offset: -1, wantErr: true},
+		{reply: "WRONG", offset: -1, wantErr: true},
+	}
+	wantSent := [][]interface{}{{"psync", "old", "42"}}
+	for _, tc := range tests {
+		t.Run(tc.reply, func(t *testing.T) {
+			cli := &stubPSyncClient{results: []psyncReceiveResult{{reply: tc.reply}}}
+			sr := &StandaloneRedis{
+				cli:    cli,
+				logger: log.WithLogger("[psync-test] "),
+			}
+
+			runID, offset, wait, err := sr.SendPSync("old", 41)
+			if !reflect.DeepEqual(cli.sent, wantSent) {
+				t.Errorf("sent commands = %#v, want %#v", cli.sent, wantSent)
+			}
+			if runID != tc.runID || offset != tc.offset {
+				t.Errorf("returned position = (%q, %d), want (%q, %d)", runID, offset, tc.runID, tc.offset)
+			}
+			if wait != nil {
+				t.Error("expected no RDB wait channel")
+			}
+			if (err != nil) != tc.wantErr {
+				t.Errorf("error = %v, want error present = %t", err, tc.wantErr)
+			}
+		})
 	}
 }

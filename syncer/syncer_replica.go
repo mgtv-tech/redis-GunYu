@@ -12,6 +12,14 @@ var ErrReplicaNoRunning = errors.New("replica leader is not running")
 func (s *syncer) ServiceReplica(req *pb.SyncRequest, stream pb.ApiService_SyncServer) error {
 	leader, wait, state, role, ok := s.acquireReplica()
 	if !ok {
+		// A paused or starting leader still owns the election. Let the
+		// follower retry this input while the data path is unavailable.
+		if role == SyncerRoleLeader && (state == SyncerStatePause || state == SyncerStateReadyRun) {
+			return stream.Send(&pb.SyncResponse{
+				Code: pb.SyncResponse_ERROR,
+				Meta: &pb.SyncResponse_Meta{Msg: "replica leader is not ready (" + state.String() + ")"},
+			})
+		}
 		s.logger.Warnf("role(%v), state(%v)", role, state)
 		stream.Send(&pb.SyncResponse{
 			Code: pb.SyncResponse_FAILURE,

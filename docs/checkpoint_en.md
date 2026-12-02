@@ -11,11 +11,12 @@
   - [4. Bisync checkpoint keys](#4-bisync-checkpoint-keys)
     - [4.1 Bisync namespace root: `checkpointName`](#41-bisync-namespace-root-checkpointname)
     - [4.2 `checkpointName:frontier`](#42-checkpointnamefrontier)
-    - [4.3 `marker:{slotTag}`](#43-markerslottag)
-    - [4.4 `latest:{slotTag}`](#44-latestslottag)
-    - [4.5 `commit:{slotTag}:<unitSeq>`](#45-commitslottagunitseq)
-    - [4.6 `index:{slotTag}`](#46-indexslottag)
-    - [4.7 `rdb:{slotTag}:<unitSeq>`](#47-rdbslottagunitseq)
+    - [4.3 `frontier:{slotTag}`](#43-frontierslottag)
+    - [4.4 `marker:{slotTag}`](#44-markerslottag)
+    - [4.5 `latest:{slotTag}`](#45-latestslottag)
+    - [4.6 `commit:{slotTag}:<unitSeq>`](#46-commitslottagunitseq)
+    - [4.7 `index:{slotTag}`](#47-indexslottag)
+    - [4.8 `rdb:{slotTag}:<unitSeq>`](#48-rdbslottagunitseq)
   - [5. Bisync sync: startup recovery and runtime updates](#5-bisync-sync-startup-recovery-and-runtime-updates)
     - [5.1 Startup recovery](#51-startup-recovery)
     - [5.2 Runtime updates](#52-runtime-updates)
@@ -83,7 +84,8 @@ The authoritative state differs by mode:
 - Bisync `sync`: the recovery point is primarily derived from each slot's
   `latest` record.
 - Bisync `pipeline`/`parallel`: the recovery point is primarily derived from
-  `frontier + commit journal`.
+  the newer of the legacy global frontier and the slot-local GC frontier
+  fences, then extended with the remaining commit journal.
 
 The constants are defined as follows:
 
@@ -116,6 +118,8 @@ Purpose:
 - Stores the `runId -> checkpointName` mapping.
 - During startup recovery, this key is used first to locate the checkpoint root
   for the current source run ID.
+
+`GetCheckpointHash` requires a non-empty current run ID and accepts an optional previous run ID as a fallback. An empty ID list or an empty current ID returns an error before contacting Redis. If no supplied ID has a mapping, the function returns `("", "", nil)`.
 
 Example:
 
@@ -283,27 +287,15 @@ Ordinary AOF replay has two modes.
    - Therefore, this can only be described as a recovery point that is kept as
      close as practical to the applied data.
 
-2. Transaction mode
+2. Transaction mode with persistent resume
 
-   Business commands and the checkpoint update are placed in the same
-   `MULTI/EXEC` transaction.
+   GunYu records `replay_pending:<runId>` before sending the native business transaction. It validates the complete EXEC reply, then publishes the run ID, version and end offset and removes the matching reservation in a Redis script. A source MULTI only closes the preceding batch at the offset before MULTI. Its own end offset is acknowledged at EXEC. Ordinary replay waits for confirmation before dispatching another batch, including in pipeline mode.
 
-   Example:
+   On standalone Redis DB 0 holds the input reservation and its confirmed high-water mark in the checkpoint hash. The confirmation script writes the root in the final selected DB. On Redis Cluster the reservation and confirmed offset share a hash slot with the business keys, at `redis-gunyu-checkpoint:txn:{slotTag}:<checkpointName>`. The writer then updates the ordinary root. Startup checks these slot-local acknowledgements as well as the root. A source transaction spanning multiple Cluster slots fails before dispatch. An older root alone is insufficient when a shard moves or a root update loses its reply.
 
-   ```redis
-   MULTI
-   SET user:1 v1
-   SET user:2 v2
-   HSET redis-gunyu-checkpoint r1_runid r1 r1_version 1
-   HSET redis-gunyu-checkpoint r1_offset 500123
-   EXEC
-   ```
+   Ordinary transactional resume and all three bisync AOF modes verify the reservation on the physical connection that executes the business commands. GunYu sends `WATCH`, reads the attempt with `HGET`, and checks the `MULTI` reply before sending any business command. Standalone watches DB 0 and restores the business DB. A missing or replaced attempt stops the batch. On a concurrent update to the watched hash, a null EXEC permits up to 16 attempts, each with a fresh read. A Cluster redirect can move the transaction to another node only after a definite non-execution result, and the destination must verify the same attempt. Business commands and the leading bisync marker retain their normal Redis transaction order. Target ACLs must allow `WATCH`, `MULTI` and `EXEC`, with `DISCARD` and `UNWATCH` for cleanup. Rolling upgrades must stop old writers before enabling this protection. The checkpoint format stays compatible. Custom transaction batchers used for guarded AOF replay must implement `WatchHashField(common.HashFieldWatch) error`. GunYu verifies this capability before reserving.
 
-   This provides stronger semantics:
-
-   - The business commands succeed.
-   - The checkpoint advances to the corresponding offset in the same
-     transaction.
+   A complete EXECABORT or a single built-in INCRBY rejected for type, integer parsing or overflow can release the reservation. Other ambiguous results keep it without a TTL. Recovery reports the DB or slot, run ID, offsets, digest and attempt. When the complete EXEC reply is available the reservation also records per-command outcomes. Stop writers, preserve the source AOF and target data, and reconcile the batch before clearing an unresolved reservation. Replaying the entire batch can repeat non-idempotent writes.
 
 ## 4. Bisync checkpoint keys
 
@@ -346,6 +338,8 @@ Second, bisync namespace metadata:
 
 - `bisync_mode`
 - `bisync_mode_mtime`
+- `<runId>_bisync_generation` — generation of the applied RDB boundary
+- `<runId>_bisync_root_run_id` — source history that established the boundary, retained across PSYNC renames
 
 Example:
 
@@ -397,6 +391,7 @@ Fields:
 
 - `version`
 - `run_id`
+- `bisync_generation`
 - `unit_seq`
 - `end_offset`
 - `mtime`
@@ -420,9 +415,52 @@ Meaning:
 - Every unit before this point has been authoritatively incorporated into the
   recovery surface.
 
-`frontier` is a namespace-global key, not state private to one slot.
+`frontier` is a namespace-global key, not state private to one slot. It is
+retained for compatibility and as the normal coordinator snapshot. It is no
+longer the only proof that allows commit journals to be garbage-collected in a
+Redis Cluster, because this key may fail over independently from journals in
+other slots.
 
-### 4.3 `marker:{slotTag}`
+### 4.3 `frontier:{slotTag}`
+
+Key:
+
+```text
+redis-gunyu-bisync:<checkpointName>:frontier:{slotTag}
+```
+
+Type:
+
+```text
+HASH
+```
+
+Fields are the same as the legacy global frontier:
+
+- `version`
+- `run_id`
+- `bisync_generation`
+- `unit_seq`
+- `end_offset`
+- `mtime`
+
+This key is a slot-local GC frontier fence. It does not describe independent
+per-slot progress. Its value is a copy of the namespace-global contiguous
+frontier at the time journals in that slot are removed.
+
+GC runs a same-slot `EVAL` inside each transaction. The script writes the fence with `HSET` before it deletes covered journals with `DEL` and removes their index members with `ZREM`. Redis 7 and later also check the caller's permission to run `ZREM` on the index before the first deletion. Frontier recovery retries cleanup of index members left over from earlier failures. It checks `EXISTS` again inside a same-slot script so a concurrently recreated journal keeps its index entry. Recovery can still use the fence if cleanup is denied. The target ACL needs to allow these commands. GC dispatches up to 64 slot transactions before receiving their replies. A connection loss after dispatch can leave the outcome unknown.
+
+A completed full RDB increments the namespace generation and resets the AOF sequence to zero. Its root, journals and frontier snapshots carry that generation. A PSYNC rename preserves the generation and the replication ID that established the RDB boundary. At startup and during mode migration, the reader also examines low-sequence journals, since a newer generation may survive in a different slot from the root. Within the chosen generation, the current replication history ranks ahead of its predecessor, and offsets order snapshots in the same history. Journal reconstruction requires consecutive sequence numbers. A newer generation represented only by a journal beyond sequence 1, with no matching base, cannot establish a contiguous prefix.
+
+Cancellation or a worker failure during RDB replay leaves the last completed root and its AOF sequence intact. A mode migration writes the root, mode and seed data in DB 0. The current source ID locates the namespace. The offset in a seed retains the ID of the replication history that produced it. If that ID has aged out of both source histories and there is no durable progress in either active history, the input requests a full sync. When the recovered ID is the source's secondary ID, a cache on the current ID cannot bypass the source's PSYNC divergence check.
+
+Older hashes lack generation fields and are read as generation zero. An interrupted legacy rename can inherit the old mapped root's origin when the two roots agree on generation and offset. Conflicting boundaries stop recovery. Key names remain compatible, but a previous binary ignores the additional fields. After a sequence reset, reusing that namespace with an older binary can replay or skip writes. Use a fresh full synchronization for that downgrade.
+
+Mirror markers are identified before applying business key filters. Redis may propagate lazy expiration as a single-key `DEL` or `UNLINK` immediately before the first marker `SET` in a transaction. The parser accepts that prefix only for the same marker key. An intervening business command still counts even if a filter drops it. For unmarked transactions and individual commands, every identified key must belong to the internal namespace for control-write suppression.
+
+### 4.4 `marker:{slotTag}`
+
+For `record_type=rdb`, `unit_seq` numbers temporary RDB markers independently of the committed AOF sequence. An interrupted full sync may leave markers and some restored keys. Only the completed RDB root establishes the new AOF boundary.
 
 Key:
 
@@ -471,7 +509,7 @@ Purpose:
 
 The `marker` is responsible for loop suppression. It is not a recovery point.
 
-### 4.4 `latest:{slotTag}`
+### 4.5 `latest:{slotTag}`
 
 Key:
 
@@ -490,6 +528,7 @@ Fields:
 - `version`
 - `run_id`
 - `syncer_id`
+- `bisync_generation`
 - `unit_seq`
 - `start_offset`
 - `end_offset`
@@ -521,7 +560,7 @@ Meaning:
 
 `latest` is an authoritative recovery source only in bisync `sync` mode.
 
-### 4.5 `commit:{slotTag}:<unitSeq>`
+### 4.6 `commit:{slotTag}:<unitSeq>`
 
 Key:
 
@@ -546,6 +585,7 @@ Fields:
 - `version`
 - `run_id`
 - `syncer_id`
+- `bisync_generation`
 - `unit_seq`
 - `start_offset`
 - `end_offset`
@@ -574,7 +614,8 @@ This key records:
 - The source run ID to which it belongs.
 - The offset range it covers.
 - The slot to which it was routed.
-- Its monotonic sequence number, `unit_seq`, within the namespace.
+- Its sequence number, `unit_seq`, within the current replay sequence. A newer
+  completed-RDB root can reset that sequence in the same namespace.
 
 It is a journal record for `pipeline`/`parallel` mode.
 
@@ -584,7 +625,7 @@ Important:
 - A `commit` only proves that one unit has been committed.
 - It must be combined with `frontier` to form an authoritative recovery point.
 
-### 4.6 `index:{slotTag}`
+### 4.7 `index:{slotTag}`
 
 Key:
 
@@ -622,7 +663,7 @@ Purpose:
 
 The `index` does not store a recovery point; it only stores index relationships.
 
-### 4.7 `rdb:{slotTag}:<unitSeq>`
+### 4.8 `rdb:{slotTag}:<unitSeq>`
 
 Key format:
 
@@ -685,7 +726,7 @@ Startup recovery proceeds as follows:
 3. Using `checkpointName=redis-gunyu-checkpoint-bisync:aa11`, GunYu scans the
    `latest:{slotTag}` key for every recovery slot.
 4. It retains only records whose `run_id` matches `r1`.
-5. It selects the record with:
+5. It selects the latest generation first. Within the same replication history and generation, it chooses:
 
    - The greatest `end_offset`.
    - The newer `mtime` if offsets are equal.
@@ -723,12 +764,22 @@ Assume a new replay unit has:
 
 `sync` mode wraps it in a real transaction:
 
+Before dispatch, bisync stores `replay_pending:<unitSeq>` in the slot's `latest` hash for sync or its GC frontier hash for pipeline/parallel. The field carries no acknowledged progress. After the native marker/business EXEC succeeds, a same-slot script verifies the attempt, publishes latest or commit/index and removes the pending field. An unresolved reservation stops recovery and mode migration. After a gap, replay compares the saved journal's generation, history, sequence, offsets, slot and digest before accepting an already applied unit. If a later write in the same slot has already committed, recovery stops before reordering that slot. Migration to sync waits until the gap closes.
+
+Stop old writers before upgrading and before rolling back. Older binaries do not implement this reservation protocol. Roll back only at a reconciled boundary with all reservations drained and the ordinary Cluster root up to date. Existing historical checkpoints cannot establish which commands succeeded in an earlier partial EXEC. The target account needs EVAL, HGET, HMGET, HSET, HDEL, SELECT for standalone DBs and, for indexed commits, ZADD on the metadata keys.
+
 ```redis
 MULTI
 SET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:marker:{slot-8338-x} \
   '{"version":"1","run_id":"r1","syncer_id":"syncer-a","unit_seq":9,"start_offset":121,"end_offset":140,"slot":8338,"digest":"deadbeef"}' \
   PX 86400000
 SET foo{slot-8338-x} value
+EXEC
+```
+
+After validating every reply, the confirmation script writes these fields and clears the reservation.
+
+```redis
 HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:latest:{slot-8338-x} \
   version 1 \
   run_id r1 \
@@ -739,7 +790,6 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:latest:{slot-8338-x} 
   slot 8338 \
   digest deadbeef \
   mtime 1710000010000000000
-EXEC
 ```
 
 After the transaction commits successfully:
@@ -749,7 +799,7 @@ After the transaction commits successfully:
 - `latest:{slot-8338-x}` becomes the latest authoritative checkpoint for that
   slot.
 
-On the next restart, if this `latest` record has the greatest offset across all
+On the next restart, if this `latest` record has the greatest offset in the active history and generation across all
 slots, recovery starts directly at `offset=140`.
 
 ## 6. Bisync pipeline/parallel: startup recovery and runtime updates
@@ -758,8 +808,8 @@ The core characteristics of `pipeline`/`parallel` mode are:
 
 - A `commit journal` is written as units commit.
 - `index` provides an index over the journal.
-- `frontier` represents the global recovery frontier that is known to be
-  contiguous and closed.
+- The legacy global `frontier` and slot-local GC frontier fences represent a
+  global recovery frontier that is known to be contiguous and closed.
 - Recovery does not simply select the greatest `unit_seq`. It extends forward
   contiguously from the current `frontier`.
 
@@ -798,7 +848,7 @@ Startup recovery proceeds as follows:
 1. The source reports its current `runId = r1`.
 2. GunYu finds `checkpointName=redis-gunyu-checkpoint-bisync:aa11` through
    `redis-gunyu-checkpoint-hash`.
-3. It reads:
+3. It reads the legacy global frontier:
 
    ```text
    redis-gunyu-checkpoint-bisync:aa11:frontier
@@ -811,21 +861,31 @@ Startup recovery proceeds as follows:
    frontier.end_offset = 321
    ```
 
-4. It calculates:
+4. It also reads every deterministic slot-local GC frontier key:
 
    ```text
-   minSeq = frontier.unit_seq + 1 = 10
+   redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:frontier:{slotTag}
    ```
 
-5. It scans every slot's `index:{slotTag}` with logic equivalent to:
+   Only fences whose `run_id` matches the active source history are eligible.
+   GunYu selects the newest contiguous snapshot from the legacy frontier and
+   all matching GC frontier fences.
+
+5. The next expected sequence in this snapshot is:
+
+   ```text
+   nextSeq = frontier.unit_seq + 1 = 10
+   ```
+
+6. It scans every slot's `index:{slotTag}` with logic equivalent to:
 
    ```redis
-   ZRANGEBYSCORE <indexKey> 10 +inf
+   ZRANGEBYSCORE <indexKey> 1 +inf
    ```
 
-6. This returns candidate `commit` keys.
-7. GunYu executes `HGETALL` for those `commit` keys.
-8. It reconstructs a contiguous frontier in `unit_seq` order.
+7. This returns candidate `commit` keys, including low sequences from a possible later RDB.
+8. GunYu executes `HGETALL` for those `commit` keys.
+9. It reconstructs a contiguous frontier in `unit_seq` order.
 
    In this example:
 
@@ -833,14 +893,14 @@ Startup recovery proceeds as follows:
    - `seq=10` exists.
    - There is no gap.
 
-9. The frontier can advance to:
+10. The frontier can advance to:
 
    ```text
    unit_seq = 10
    end_offset = 400
    ```
 
-10. The final startup recovery point is:
+11. The final startup recovery point is:
 
     ```text
     run_id = r1
@@ -890,6 +950,12 @@ SET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:marker:{slot-8338-x} \
   '{"version":"1","run_id":"r1","syncer_id":"syncer-a","unit_seq":9,"start_offset":121,"end_offset":140,"slot":8338,"digest":"deadbeef"}' \
   PX 86400000
 SET foo{slot-8338-x} value
+EXEC
+```
+
+After validating every reply, the confirmation script writes these fields and clears the reservation.
+
+```redis
 HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:00000000000000000009 \
   version 1 \
   run_id r1 \
@@ -903,7 +969,6 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:
 ZADD redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:index:{slot-8338-x} \
   9 \
   redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:00000000000000000009
-EXEC
 ```
 
 After this transaction commits:
@@ -942,11 +1007,11 @@ offset = 120
 Only after `unit 9` also completes can the coordinator:
 
 1. Incorporate both `seq=9` and `seq=10` into the contiguous frontier.
-2. Update `checkpointName:frontier`.
-3. Delete the `commit` keys absorbed by the frontier.
-4. Execute `ZREM` on their corresponding `index` entries.
+2. Update the legacy `checkpointName:frontier`.
+3. For each affected slot, atomically write the slot-local GC frontier fence,
+   delete the covered `commit` keys, and remove their `index` entries.
 
-The resulting update may look like:
+The following shows the replicated write effects of the global update and the slot-local script:
 
 ```redis
 HSET redis-gunyu-checkpoint-bisync:aa11:frontier \
@@ -956,9 +1021,17 @@ HSET redis-gunyu-checkpoint-bisync:aa11:frontier \
   end_offset 160 \
   mtime 1710000011000000000
 
+MULTI
+HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:frontier:{slot-8338-x} \
+  version 1 \
+  run_id r1 \
+  unit_seq 10 \
+  end_offset 160 \
+  mtime 1710000011000000000
 DEL redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:00000000000000000009
 DEL redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:00000000000000000010
 ZREM redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:index:{slot-8338-x} <commitKey9> <commitKey10>
+EXEC
 ```
 
 The `pipeline`/`parallel` recovery surface therefore advances in two layers:
@@ -998,18 +1071,23 @@ Two migration examples:
 
 1. `sync -> pipeline|parallel`
 
-   - Scan `latest` in the old namespace.
-   - Select the best `latest` record.
-   - Convert it into a seed.
+   - Read the completed root and scan the per-slot `latest` records in the old namespace.
+   - Choose a confirmed boundary using its generation and replication history. Preserve the boundary's source ID in the seed.
    - Write the root checkpoint and `frontier` in the new namespace.
 
 2. `pipeline|parallel -> sync`
 
-   - Read the old `frontier` first.
-   - Read the commit journal after the frontier.
+   - Read the completed root, global `frontier`, and slot-local GC fences.
+   - Read indexed journals starting at sequence 1 so a newer generation can be detected even if the root or a snapshot rolled back.
    - Reconstruct the contiguous frontier.
    - Convert the frontier into a seed.
    - Write the root checkpoint and one `latest` record in the new namespace.
+
+### Switching to ordinary replay
+
+Stop the previous writer before switching modes. Startup copies the boundary selected by bisync recovery into the ordinary root. Sync uses the completed root and the slot latest records. Pipeline and parallel rebuild the contiguous frontier. A pending reservation, a commit beyond a gap, or conflicting recovery histories stop the switch. The ordinary root retains the replication ID that owns the offset so the source can validate a secondary ID during PSYNC. Publication checks the source mapping before changing it. Other aliases can still use the old namespace.
+
+On standalone Redis an ordinary RunID rotation writes the new root in the DB selected by recovery. The index stays in DB 0. If a legacy bisync root occupies the configured ordinary key, startup selects a separate ordinary key in the same Redis slot.
 
 Therefore:
 
@@ -1033,7 +1111,7 @@ corresponding `checkpointName` hash:
 - `<runId>_mtime`
 
 This deletion path is primarily used for non-bisync checkpoint fields or shared
-root checkpoint fields.
+root checkpoint fields. When clearing a paused input, GunYu removes the current and previous IDs in a shared namespace together. It deletes the recovery-selected DB or ordinary Cluster slot last, so an interrupted reset cannot expose an older copy. This ordering uses the existing checkpoint format.
 
 ### 8.2 Periodic stale checkpoint GC
 
@@ -1043,10 +1121,13 @@ The general GC flow is:
 2. Scan `redis-gunyu-checkpoint-hash`.
 3. For each `runId -> checkpointName` mapping:
 
-   - If the run ID still exists, delete stale copies while retaining the newest
-     copy where possible.
-   - If the run ID no longer exists and every copy of its checkpoint has become
-     empty, delete the mapping from `checkpoint-hash`.
+   - For an active run ID, retain the recovery-selected root. Ordinary roots are ordered by offset. Bisync roots use the same generation and offset comparison as startup, and DB 0 is also protected because active writers publish there. Ordinary checkpoint groups missing the offset field are incomplete. Readers continue to other candidates, while an invalid stored offset reports an error.
+   - Offset zero is recoverable. Before deleting a stale root, GC atomically checks the scanned fields and any pending replay reservation. A refresh, scan failure, or rejected deletion preserves the mapping for another pass.
+   - On standalone Redis, GC atomically checks that the inactive RunID still maps to the scanned namespace and that every populated DB is clear before removing the mapping. Cluster GC retains the RunID mapping because a new acknowledgement can be written in another slot while the alias is being checked. Retired mappings may therefore accumulate on Cluster targets.
+
+On standalone Redis the deletion script checks the DB 0 slot-0 latest and GC frontier hashes for fields beginning with `replay_pending:`. A pending unit protects a bisync root in any DB and keeps its RunID mapping discoverable even when the root is already missing. Both checks require HKEYS on the two slot hashes.
+
+Explicit cleanup propagates a rejected HDEL to the caller. After a partial deletion across databases, the caller can retry, including fields already absent. GC requires permission to run EVAL and the Redis commands inside its checks.
 
 This GC primarily operates on ordinary checkpoint roots. It is not responsible
 for generally scanning every derived bisync key.
@@ -1061,6 +1142,7 @@ The implementation therefore performs an explicit best-effort cleanup of:
 
 - The root key: `checkpointName`
 - The frontier key: `checkpointName:frontier`
+- Per-slot GC frontier fence keys
 - Per-slot `marker` keys
 - Per-slot `latest` keys
 - Per-slot `index` keys
@@ -1087,10 +1169,17 @@ The current implementation can be summarized in three parts.
 
    - `commit` only indicates that one unit has been committed.
    - `index` only indexes the journal.
-   - `frontier` represents the current global recovery frontier that has been
-     closed contiguously.
-   - The authoritative recovery point is the result of contiguously
-     reconstructing `frontier + commit journal`.
+   - The legacy global `frontier` remains compatible and operational.
+   - A slot-local GC frontier fence is the same global contiguous frontier,
+     persisted atomically with journal deletion in that slot.
+   - The authoritative recovery point is the result of selecting the newest
+     matching legacy/GC frontier and contiguously extending it with the
+     remaining commit journal.
+
+This fence prevents a journal GC in one Redis Cluster shard from becoming
+unrecoverable when the legacy global frontier in another shard rolls back. It
+does not provide strong consistency, eliminate replay after a genuine journal
+gap, or by itself qualify Redis 8 durability.
 
 Looking at only one checkpoint key can easily lead to an incorrect
 interpretation of recovery semantics.

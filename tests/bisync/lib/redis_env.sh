@@ -7,6 +7,21 @@ _redis_env_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/lib"
 source "${_redis_env_lib_dir}/test_ports.sh"
 unset _redis_env_lib_dir
 
+build_test_syncer() {
+  local dir=$1
+  if [[ -n "${SMOKE_COVER_BINARY:-}" ]]; then
+    cp "${SMOKE_COVER_BINARY}" "${dir}/redisGunYu"
+  else
+    (cd "${ROOT}" && GOCACHE="${dir}/gocache" go build -o "${dir}/redisGunYu" ./main.go)
+  fi
+}
+
+record_smoke_syncer_pid() {
+  if [[ -n "${SMOKE_COVER_BINARY:-}" ]]; then
+    echo "$1" >> "${GOCOVERDIR}/started.pids"
+  fi
+}
+
 require_command() {
   local tool=$1
   local install_hint=${2:-}

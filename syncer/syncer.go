@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,6 +76,12 @@ type Syncer interface {
 	TransactionMode() bool
 }
 
+// FullSyncer can reset a paused input's local history before a forced full sync.
+type FullSyncer interface {
+	Syncer
+	ResetLocalHistory() ([]string, error)
+}
+
 var (
 	syncerStateGauge = metric.NewGaugeVec(metric.GaugeVecOpts{
 		Namespace: config.AppName,
@@ -85,6 +92,10 @@ var (
 )
 
 func NewSyncer(cfg SyncerConfig) Syncer {
+	return NewFullSyncer(cfg)
+}
+
+func NewFullSyncer(cfg SyncerConfig) FullSyncer {
 	state := SyncerStateReadyRun
 	if cfg.InitialPaused {
 		state = SyncerStatePause
@@ -320,6 +331,40 @@ func (s *syncer) DelRunId() {
 	if len(runIds) > 0 {
 		channel.DelRunId(runIds[0])
 	}
+}
+
+// ResetLocalHistory returns the same source histories that the caller must clear on the target.
+// A cold, paused input has not issued PSYNC yet, even if its store contains an old RDB.
+func (s *syncer) ResetLocalHistory() ([]string, error) {
+	ids := s.RunIds()
+	if len(ids) == 0 {
+		cli, err := client.NewRedis(s.cfg.Input)
+		if err != nil {
+			return nil, err
+		}
+		defer cli.Close()
+		current, previous, err := redis.GetRunIds(cli)
+		if err != nil {
+			return nil, err
+		}
+		ids = []string{current, previous}
+	}
+	var histories []string
+	for i, id := range ids {
+		if i > 0 && (id == "" || id == strings.Repeat("0", 40) || id == ids[0]) {
+			continue
+		}
+		if len(id) != 40 || strings.Trim(id, "0123456789abcdefABCDEF") != "" || id == strings.Repeat("0", 40) {
+			return nil, fmt.Errorf("invalid source replication ID %q", id)
+		}
+		histories = append(histories, id)
+	}
+	for _, id := range histories {
+		if err := s.channel.DelRunId(id); err != nil {
+			return nil, err
+		}
+	}
+	return histories, nil
 }
 
 func (s *syncer) updateStateMetric() {
@@ -561,7 +606,7 @@ func (s *syncer) newOutput(wait usync.WaitCloser) (*RedisOutput, error) {
 			s.logger.Errorf("%s", err.Error())
 			return nil, errors.Join(ErrQuit, err)
 		}
-		err = s.updateCheckpoint(wait, localCheckpoint, []string{id1, id2})
+		localCheckpoint, err = s.updateCheckpoint(wait, localCheckpoint, []string{id1, id2}, needsBisyncNamespace)
 		if err != nil {
 			return nil, errors.Join(ErrRestart, err)
 		}
@@ -634,6 +679,38 @@ func (s *syncer) resolveBisyncCheckpointNameWithClient(cli client.Redis, ids []s
 	}
 
 	if !ok {
+		if !strings.HasPrefix(cpName, checkpoint.BisyncCheckpointKeyPrefix+":") {
+			// Do not reuse a plain non-bisync checkpoint key as a bisync namespace root;
+			// promote it into a dedicated bisync namespace so generation/DB0 semantics apply.
+			var seed *checkpoint.BisyncNamespaceSeed
+			root, _, err := checkpoint.GetCheckpoint(cli, cpName, ids)
+			if err != nil {
+				return "", err
+			}
+			if root != nil && root.RunId != "?" && root.Offset >= 0 {
+				seed, err = checkpoint.NewBisyncNamespaceSeedFromCheckpoint(root, 0)
+				if err != nil {
+					return "", err
+				}
+			}
+			newCheckpointName, err := checkpoint.NewBisyncCheckpointName()
+			if err != nil {
+				return "", err
+			}
+			if err := s.seedBisyncNamespace(cli, newCheckpointName, ids[0], desiredMode, seed); err != nil {
+				return "", err
+			}
+			if err := checkpoint.SetCheckpointHash(cli, ids[0], newCheckpointName); err != nil {
+				return "", err
+			}
+			if cpRunID != "" && cpRunID != ids[0] {
+				if err := checkpoint.DelCheckpointHash(cli, cpRunID); err != nil {
+					s.logger.Warnf("delete old checkpoint hash failed: runid(%s), cpName(%s), err(%v)", cpRunID, cpName, err)
+				}
+			}
+			s.logger.Infof("bisync checkpoint namespace upgraded from plain checkpoint: old(%s) -> new(%s,%s)", cpName, newCheckpointName, desiredMode)
+			return newCheckpointName, nil
+		}
 		// If inference still cannot determine the mode, treat this namespace as freshly initialized.
 		if err := checkpoint.SaveBisyncNamespaceMode(cli, cpName, desiredMode); err != nil {
 			return "", err
@@ -661,17 +738,11 @@ func (s *syncer) resolveBisyncCheckpointNameWithClient(cli client.Redis, ids []s
 	if err != nil {
 		return "", err
 	}
-	if seed != nil {
-		// Once the checkpoint hash is repointed, the new namespace must be readable
-		// through the current source run IDs instead of the historical one that
-		// produced the old authoritative state.
-		seed.RunID = preferredBisyncMigrationRunID(ids, seed.RunID)
-	}
 	newCheckpointName, err := checkpoint.NewBisyncCheckpointName()
 	if err != nil {
 		return "", err
 	}
-	if err := s.seedBisyncNamespace(cli, newCheckpointName, desiredMode, seed); err != nil {
+	if err := s.seedBisyncNamespace(cli, newCheckpointName, ids[0], desiredMode, seed); err != nil {
 		return "", err
 	}
 	if err := checkpoint.SetCheckpointHash(cli, ids[0], newCheckpointName); err != nil {
@@ -692,11 +763,17 @@ func (s *syncer) resolveBisyncCheckpointNameWithClient(cli client.Redis, ids []s
 // inferBisyncNamespaceMode backfills mode metadata for legacy bisync namespaces
 // by inspecting whichever recovery structures already exist in Redis.
 func (s *syncer) inferBisyncNamespaceMode(cli client.Redis, checkpointName string, ids []string, recoverySlots []uint16) (checkpoint.BisyncMode, bool, error) {
-	// A non-empty frontier snapshot can only be produced by `parallel` mode.
-	frontier, err := checkpoint.LoadBisyncFrontierSnapshot(cli, checkpoint.BisyncFrontierKey(checkpointName), ids)
+	// A non-empty global frontier or slot-local GC frontier can only be
+	// produced by the pipeline/parallel recovery family.
+	legacyFrontier, err := checkpoint.LoadBisyncFrontierSnapshot(cli, checkpoint.BisyncFrontierKey(checkpointName), ids)
 	if err != nil {
 		return "", false, err
 	}
+	gcFrontier, _, err := checkpoint.LoadBisyncGCFrontier(cli, checkpointName, recoverySlots, ids)
+	if err != nil {
+		return "", false, err
+	}
+	frontier := checkpoint.NewerBisyncFrontier(legacyFrontier, gcFrontier, ids...)
 	if frontier != nil && frontier.UnitSeq > 0 {
 		return checkpoint.BisyncModeParallel, true, nil
 	}
@@ -709,6 +786,16 @@ func (s *syncer) inferBisyncNamespaceMode(cli client.Redis, checkpointName strin
 	if best != nil {
 		return checkpoint.BisyncModeSync, true, nil
 	}
+	// The root shard may lose both its mode marker and checkpoint. A
+	// first post-RDB journal on another shard still identifies the mode
+	// family before the first global frontier or GC fence was written.
+	records, err := checkpoint.LoadBisyncCommitRecords(cli, checkpointName, recoverySlots, ids, 1)
+	if err != nil {
+		return "", false, err
+	}
+	if len(records) > 0 {
+		return checkpoint.BisyncModeParallel, true, nil
+	}
 	return "", false, nil
 }
 
@@ -719,9 +806,20 @@ func (s *syncer) loadBisyncMigrationSeed(cli client.Redis, checkpointName string
 	case checkpoint.BisyncModeSync:
 		// Sync already stores a recoverable latest record, so migration can
 		// reuse the best checkpoint directly.
-		best, _, err := checkpoint.LoadBisyncLatestStartRecord(cli, checkpointName, recoverySlots, ids)
+		root, _, err := checkpoint.GetCheckpoint(cli, checkpointName, ids)
 		if err != nil {
 			return nil, err
+		}
+		best, _, err := checkpoint.LoadBisyncRecoveryLatest(cli, checkpointName, recoverySlots, ids, root)
+		if err != nil {
+			return nil, err
+		}
+		useRoot, err := checkpoint.BisyncLatestUsesRoot(root, best, ids, false)
+		if err != nil {
+			return nil, err
+		}
+		if useRoot {
+			return checkpoint.NewBisyncNamespaceSeedFromCheckpoint(root, 0)
 		}
 		if best != nil {
 			return checkpoint.NewBisyncNamespaceSeedFromRecord(best)
@@ -729,23 +827,18 @@ func (s *syncer) loadBisyncMigrationSeed(cli client.Redis, checkpointName string
 	case checkpoint.BisyncModePipeline, checkpoint.BisyncModeParallel:
 		// `pipeline` and `parallel` may need journal replay after the saved frontier snapshot to
 		// reconstruct the highest contiguous recovery point.
-		snapshot, err := checkpoint.LoadBisyncFrontierSnapshot(cli, checkpoint.BisyncFrontierKey(checkpointName), ids)
+		root, _, err := checkpoint.GetCheckpoint(cli, checkpointName, ids)
 		if err != nil {
 			return nil, err
 		}
-		minSeq := int64(1)
-		if snapshot != nil && snapshot.UnitSeq > 0 {
-			minSeq = snapshot.UnitSeq + 1
-		}
-		records, err := checkpoint.LoadBisyncCommitRecords(cli, checkpointName, recoverySlots, ids, minSeq)
+		frontier, _, later, err := checkpoint.LoadBisyncReplayFrontier(cli, checkpointName, recoverySlots, ids, root)
 		if err != nil {
 			return nil, err
 		}
-		frontier, err := checkpoint.RebuildBisyncFrontier(snapshot, records)
-		if err != nil {
-			return nil, err
+		if len(later) > 0 {
+			return nil, fmt.Errorf("%w: mode migration would discard %d later commits; resume the original mode first", checkpoint.ErrBisyncJournalGap, len(later))
 		}
-		if frontier != nil && frontier.UnitSeq > 0 {
+		if frontier != nil {
 			// Sync recovery only needs one authoritative start point, so migration
 			// does not rebuild the full per-slot latest set ahead of time.
 			return checkpoint.NewBisyncNamespaceSeedFromFrontier(frontier, 0)
@@ -759,15 +852,25 @@ func (s *syncer) loadBisyncMigrationSeed(cli client.Redis, checkpointName string
 
 // seedBisyncNamespace writes the minimum recovery state required for a fresh
 // namespace in the requested mode before persisting mode metadata.
-func (s *syncer) seedBisyncNamespace(cli client.Redis, checkpointName string, mode checkpoint.BisyncMode, seed *checkpoint.BisyncNamespaceSeed) error {
+func (s *syncer) seedBisyncNamespace(cli client.Redis, checkpointName, currentRunID string, mode checkpoint.BisyncMode, seed *checkpoint.BisyncNamespaceSeed) error {
+	// Scanning a plain checkpoint on standalone Redis may leave another DB selected.
+	if err := redis.SelectDB(cli, 0); err != nil {
+		return err
+	}
 	if seed != nil {
 		// The shared checkpoint offset is always written so both mode families retain a
 		// basic resume point even before their mode-specific state is consulted.
+		rootRunID := seed.RootRunID
+		if rootRunID == "" {
+			rootRunID = seed.RunID
+		}
 		if err := checkpoint.SetCheckpoint(cli, &checkpoint.CheckpointInfo{
-			Key:     checkpointName,
-			RunId:   seed.RunID,
-			Offset:  seed.Offset,
-			Version: config.Version,
+			Key:              checkpointName,
+			BisyncGeneration: seed.Generation,
+			BisyncRootRunID:  rootRunID,
+			RunId:            currentRunID,
+			Offset:           seed.Offset,
+			Version:          config.Version,
 		}); err != nil {
 			return err
 		}
@@ -775,16 +878,17 @@ func (s *syncer) seedBisyncNamespace(cli client.Redis, checkpointName string, mo
 		case checkpoint.BisyncModePipeline, checkpoint.BisyncModeParallel:
 			// `pipeline` and `parallel` recovery use the namespace-level frontier snapshot as its
 			// authoritative contiguous progress marker.
-			if err := checkpoint.SaveBisyncFrontierSnapshot(cli, checkpoint.BisyncFrontierKey(checkpointName), seed.FrontierSnapshot()); err != nil {
+			snapshot := seed.FrontierSnapshot()
+			snapshot.RunID = rootRunID
+			if err := checkpoint.SaveBisyncFrontierSnapshot(cli, checkpoint.BisyncFrontierKey(checkpointName), snapshot); err != nil {
 				return err
 			}
 		case checkpoint.BisyncModeSync:
 			// Sync recovery reads the latest record directly, so seed one record
 			// that matches the checkpoint offset written above.
 			record := seed.LatestRecord(checkpointName)
-			args := []interface{}{record.Key}
-			args = append(args, record.HashArgs()...)
-			if _, err := cli.Do("hset", args...); err != nil {
+			record.RunID = rootRunID
+			if err := redis.HSet(cli, record.Key, record.HashArgs()...); err != nil {
 				return err
 			}
 		default:
@@ -803,15 +907,6 @@ func bisyncRecoverySlotsForConfig(redisCfg config.RedisConfig) []uint16 {
 		slots[slot] = uint16(slot)
 	}
 	return slots
-}
-
-func preferredBisyncMigrationRunID(ids []string, fallback string) string {
-	for _, id := range ids {
-		if id != "" {
-			return id
-		}
-	}
-	return fallback
 }
 
 // cleanupBisyncNamespace best-effort deletes the old bisync namespace right
@@ -834,6 +929,7 @@ func (s *syncer) cleanupBisyncNamespace(cli client.Redis, checkpointName string,
 		slotKeys = append(slotKeys,
 			checkpoint.BisyncMarkerKey(checkpointName, slotTag),
 			checkpoint.BisyncLatestCheckpointKey(checkpointName, slotTag),
+			checkpoint.BisyncGCFrontierKey(checkpointName, slotTag),
 		)
 		indexKey := checkpoint.BisyncCommitIndexKey(checkpointName, slotTag)
 		slotKeys = append(slotKeys, indexKey)
@@ -952,20 +1048,28 @@ func deleteBisyncKeysInChunks(cli client.Redis, keys []string, chunkSize int) er
 	return errors.Join(errs...)
 }
 
-func (s *syncer) updateCheckpoint(wait usync.WaitCloser, localCheckpoint string, ids []string) error {
-	return util.RetryLinearJitter(wait.Context(), func() error {
+func (s *syncer) updateCheckpoint(wait usync.WaitCloser, configured string, ids []string, bisync bool) (string, error) {
+	localCheckpoint := configured
+	err := util.RetryLinearJitter(wait.Context(), func() error {
 		cli, err := client.NewRedis(s.cfg.Output)
 		if err != nil {
 			return err
 		}
 		defer cli.Close()
 
+		if !bisync {
+			localCheckpoint, err = checkpoint.OrdinaryCheckpointName(cli, configured)
+			if err != nil {
+				return err
+			}
+		}
 		err = checkpoint.UpdateCheckpoint(cli, localCheckpoint, ids)
 		if err != nil {
 			s.logger.Errorf("update checkpoint : redis(%s), local(%s), ids(%v), error(%v)", s.cfg.Output.Address(), localCheckpoint, ids, err)
 		}
 		return err
 	}, 5, time.Second*1, 0.3)
+	return localCheckpoint, err
 }
 
 func choseKeyInSlots(prefix string, slots *config.RedisSlots) string {

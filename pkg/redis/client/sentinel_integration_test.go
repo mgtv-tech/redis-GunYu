@@ -127,6 +127,12 @@ sentinel parallel-syncs %s 1
 	dataClient, err := client.NewRedis(cfg)
 	require.NoError(t, err)
 	require.NoError(t, common.StringIsOk(dataClient.Do("SET", "sentinel:test:key", "before-failover")))
+	count, err := common.Int(dataClient.Do("INCRBY", "sentinel:test:counter", 3))
+	require.NoError(t, err)
+	require.Equal(t, 3, count)
+	acks, err := common.Int(dataClient.Do("WAIT", 2, 10000))
+	require.NoError(t, err)
+	require.Equal(t, 2, acks)
 	require.NoError(t, dataClient.Close())
 
 	wrongSentinelPassword := *cfg.Clone()
@@ -175,6 +181,15 @@ sentinel parallel-syncs %s 1
 	value, err := common.String(dataClient.Do("GET", "sentinel:test:key"))
 	require.NoError(t, err)
 	assert.Equal(t, "after-failover", value)
+	count, err = common.Int(dataClient.Do("INCRBY", "sentinel:test:counter", 4))
+	require.NoError(t, err)
+	require.Equal(t, 7, count)
+	node, err := conn.NewRedisConn(config.RedisConfig{Addresses: config.SliceString{newMaster}, Password: testDataPassword, Type: config.RedisTypeStandalone})
+	require.NoError(t, err)
+	defer node.Close()
+	stored, err := common.String(node.Do("GET", "sentinel:test:counter"))
+	require.NoError(t, err)
+	require.Equal(t, "7", stored)
 	require.NoError(t, dataClient.Close())
 }
 

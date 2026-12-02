@@ -77,10 +77,6 @@ func (ts *typologyTestSuite) genShards(id string) []*config.RedisClusterShard {
 	}
 }
 
-func (ts *typologyTestSuite) SetupTest() {
-
-}
-
 func (ts *typologyTestSuite) addShard(redisCfg *config.RedisConfig) {
 	sd := redisCfg.GetClusterShards()
 	sd = append(sd, sd[0])
@@ -106,8 +102,13 @@ func (ts *typologyTestSuite) SetupSubTest() {
 	for _, s := range shards {
 		ts.outRedis.Addresses = append(ts.outRedis.Addresses, s.Master.Address)
 	}
+}
 
-	gomonkey.ApplyFunc(redis.FixTopology, func(redisCfg *config.RedisConfig) error {
+func (ts *typologyTestSuite) SetupTest() {
+	// Each suite test owns one set of process-wide patches across its subtests.
+	patches := gomonkey.NewPatches()
+	ts.T().Cleanup(patches.Reset)
+	patches.ApplyFunc(redis.FixTopology, func(redisCfg *config.RedisConfig) error {
 		isInput := ts.inRedis.FindNode(redisCfg.Address()) != nil
 		if (isInput && ts.enableAddShard == 1) || (!isInput && ts.enableAddShard == 2) {
 			ts.addShard(redisCfg)
@@ -130,7 +131,7 @@ func (ts *typologyTestSuite) SetupSubTest() {
 		return nil
 	})
 
-	gomonkey.ApplyFunc(checkMigrating, func(ctx context.Context, redisCfg config.RedisConfig) (bool, error) {
+	patches.ApplyFunc(checkMigrating, func(ctx context.Context, redisCfg config.RedisConfig) (bool, error) {
 		if ts.migratingError != nil {
 			return false, ts.migratingError
 		}

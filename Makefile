@@ -2,7 +2,7 @@
 ### definition
 BINARY_NAME := "redisGunYu"
 ARTIFACT_ROOT ?= $(CURDIR)/.artifacts/tests
-COVERAGE_MIN ?= 30.5
+COVERAGE_MIN ?= 90
 
 
 GOPATHVAR=${GOPATH}

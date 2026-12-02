@@ -37,11 +37,7 @@ The current implementation supports:
 - pipeline replay mode
 - replay-unit-level retry on target `MOVED` / `ASK` redirects
 
-The current implementation wraps each replay unit in a real Redis `MULTI/EXEC` transaction. The transaction writes:
-
-- a short-lived marker for reverse-link mirrored transaction suppression
-- business commands
-- bisync recovery metadata
+For AOF replay, GunYu reserves the unit in its target slot, sends the mirror marker and business commands in a native Redis transaction, and checks every EXEC result before publishing recovery metadata. An unresolved reservation stops automatic recovery. RDB completion uses its own root boundary.
 
 Design selection details are in [bisync_scheme_selection_en.md](./bisync_scheme_selection_en.md). Implementation details are in [bisync_scheme1_impl_en.md](./bisync_scheme1_impl_en.md). Chinese versions are [bisync.md](./bisync.md), [bisync_scheme_selection.md](./bisync_scheme_selection.md), and [bisync_scheme1_impl.md](./bisync_scheme1_impl.md). Checkpoint key details are currently documented in [checkpoint_zh.md](./checkpoint_zh.md).
 
@@ -85,7 +81,7 @@ output:
 | `bisyncEnabled` | `true` | The only explicit bisync switch. Default is `false`. |
 | `replayTransaction` | `true` | Recommended. It is not the bisync switch, but still controls the normal replay path. |
 | `mode` | `sync` / `pipeline` | AOF replay execution semantics. In non-bisync replay, `pipeline` replaces the old pipeline mode. |
-| `resumeFromBreakPoint` | `true` | Recommended for breakpoint resume. |
+| `resumeFromBreakPoint` | `true` | Bisync persists its RDB boundary and replay metadata even when the ordinary checkpoint option is disabled. |
 | `keyExists` | `replace` / `ignore` / `error` | Behavior when target keys already exist during RDB full sync. |
 
 `mode` has two values:
@@ -104,13 +100,12 @@ Bisync splits the source replication stream into replay units:
 - source transaction: the whole `MULTI ... EXEC` becomes one replay unit
 - RDB entry: replay units are built per key or split-key segment
 
-Each replay unit is committed to the target Redis as a real transaction:
+The AOF business transaction has the following shape.
 
 ```redis
 MULTI
 SET redis-gunyu-bisync:<checkpointName>:marker:{slotTag} <marker> PX <ttl>
 ... business commands ...
-HSET/ZADD ... bisync metadata ...
 EXEC
 ```
 
@@ -128,12 +123,19 @@ Common keys:
 | --- | --- |
 | `redis-gunyu-checkpoint-bisync:<id>` | bisync namespace root |
 | `redis-gunyu-checkpoint-bisync:<id>:frontier` | global contiguous recovery point in `pipeline` mode |
+| `redis-gunyu-bisync:<checkpointName>:frontier:{slotTag}` | slot-local transactional copy of the global contiguous frontier used to fence journal GC |
 | `redis-gunyu-bisync:<checkpointName>:marker:{slotTag}` | mirrored transaction suppression marker |
 | `redis-gunyu-bisync:<checkpointName>:latest:{slotTag}` | slot-local recovery point in `sync` mode |
 | `redis-gunyu-bisync:<checkpointName>:commit:{slotTag}:<unitSeq>` | commit journal in `pipeline` mode |
 | `redis-gunyu-bisync:<checkpointName>:index:{slotTag}` | commit journal index in `pipeline` mode |
 
 These keys are GunYu control-plane keys. Business clients must not read, write, migrate, or delete them.
+
+The first incremental journal after a completed RDB has sequence 1. Startup and mode migration identify the RDB generation and extend its contiguous frontier up to the first missing sequence. A PSYNC replication ID change preserves applied progress. Existing namespaces remain readable. Once new generations are written, older readers cannot distinguish them during recovery.
+
+GC dispatches up to 64 slot transactions at a time. In each slot, an `EVAL` script writes the fence before removing journals and index members. Redis 7 and later check `ZREM` permission before deleting journals. Recovery rechecks that a journal is absent before removing a leftover index member. The target GunYu user needs permission for `EVAL`, `HSET`, `DEL`, `ZREM`, and `EXISTS`.
+
+Reverse replay identifies the mirror marker before filtering business keys. Lazy expiration can prepend a single-key `DEL` or `UNLINK` of the old marker. A valid marker `SET` immediately following it on the same key still suppresses the mirrored business writes. For unmarked control writes, suppression requires every key of every command to be internal, including a single deletion that Redis propagates without transaction delimiters.
 
 ## 6. Unsupported or Not Recommended Commands
 
@@ -190,6 +192,11 @@ Other multi-key commands are handled conservatively. If safety cannot be proven,
 
    In other words, under extreme failures, abnormal exits, or recovery windows, `pipeline` cannot guarantee strict data consistency. If your business cannot accept that risk, use `sync` or prepare extra reconciliation and repair steps before production rollout.
 
+   The slot-local GC frontier prevents a different failure: a journal deletion
+   surviving in one cluster shard while the only frontier copy rolls back in
+   another shard. It does not prevent genuine journal-gap replay or make Redis
+   asynchronous failover strongly consistent.
+
 3. RDB replay does not provide per-key authoritative recovery points.
 
    The RDB bisync path provides mirrored-write suppression and full sync replay, but authoritative recovery still relies on the full-RDB checkpoint barrier.
@@ -232,6 +239,7 @@ Unit test coverage includes:
 - strict routing and `COMMAND GETKEYS` fallback
 - filtered transaction projection
 - frontier rebuild
+- transactional slot-local GC frontier and global-frontier rollback recovery
 - checkpoint namespace migration
 - full-slot cluster recovery scanning
 - bisync remains enabled when `CanTransaction=false`
@@ -323,3 +331,7 @@ Production acceptance criteria:
 - commit journal does not accumulate abnormally
 - goroutine count, RSS, storer directory size, and Redis memory do not grow abnormally
 - business traffic does not contain unsupported or unverified commands
+
+Redis 7.4.1 remains the qualified baseline. Redis 8 core compatibility results
+do not make Redis 8 durability-qualified; the required failover, soak, and
+benchmark reports must still complete and be retained.

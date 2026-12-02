@@ -4,20 +4,25 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/mgtv-tech/redis-GunYu/pkg/redis/client/common"
 	"github.com/mgtv-tech/redis-GunYu/pkg/util"
 )
 
 type txnBatcher struct {
-	err     error
-	cluster *Cluster
-	cmds    []string
-	cmdArgs [][]interface{}
-	node    *redisNode
-	request *nodePipelineRequest
-	slot    *uint16
-	asking  bool
+	watch          *common.HashFieldWatch
+	watchOnce      sync.Once
+	watchedReplies []interface{}
+	watchedErr     error
+	err            error
+	cluster        *Cluster
+	cmds           []string
+	cmdArgs        [][]interface{}
+	node           *redisNode
+	request        *nodePipelineRequest
+	slot           *uint16
+	asking         bool
 }
 
 const txnRedirectMaxRetries = 5
@@ -25,6 +30,14 @@ const txnRedirectMaxRetries = 5
 func (tb *txnBatcher) joinError(err error) error {
 	tb.err = errors.Join(tb.err, err)
 	return err
+}
+
+// TransactionSlot is available after Put has resolved every business key.
+func (tb *txnBatcher) TransactionSlot() (uint16, bool) {
+	if tb.slot == nil {
+		return 0, false
+	}
+	return *tb.slot, true
 }
 
 func (tb *txnBatcher) Len() int {
@@ -90,16 +103,58 @@ func (tb *txnBatcher) Exec() ([]interface{}, error) {
 	return tb.Receive()
 }
 
+// WatchHashField binds the guard to the slot already established by Put.
+func (tb *txnBatcher) WatchHashField(w common.HashFieldWatch) error {
+	if tb.slot == nil || hash(w.Key) != *tb.slot || w.BusinessDB != 0 {
+		return errors.New("watched replay reservation must be in the business slot and DB 0")
+	}
+	tb.watch = &w
+	return nil
+}
+
+// Use one checked-out connection for WATCH through EXEC. Complete the wire
+// exchange in dispatch order, including redirects, before a later unit can
+// overtake this one on a different connection to the same slot.
+func (tb *txnBatcher) execWatched() ([]interface{}, error) {
+	for attempt := 0; attempt <= txnRedirectMaxRetries; attempt++ {
+		node := tb.node
+		conn, err := node.getConn()
+		if err != nil {
+			return nil, errors.Join(common.ErrTxnNotExecuted, err)
+		}
+		wire := common.TxnWire{Reader: conn.br, Send: conn.send, Flush: conn.flush, Receive: conn.receive, Discard: conn.shutdown}
+		replies, err := tb.watch.Exec(wire, tb.cmds, tb.cmdArgs, tb.asking)
+		if !conn.isClosed() {
+			node.releaseConn(conn)
+		}
+		var redirect common.RedisError
+		if !errors.Is(err, common.ErrTxnNotExecuted) || !errors.As(err, &redirect) {
+			return replies, err
+		}
+		status := common.CheckReply(redirect)
+		if status != common.KrespMove && status != common.KrespAsk {
+			return replies, err
+		}
+		if e := tb.handleRedirect(redirect); e != nil {
+			return nil, errors.Join(common.ErrTxnNotExecuted, e)
+		}
+	}
+	return nil, fmt.Errorf("%w: watched transaction redirected too many times", common.ErrTxnNotExecuted)
+}
+
 // Dispatch 把当前事务注册到目标节点的 ordered pipeline。
 // 成功返回只表示事务已经进入该节点的顺序发送队列，并不代表已经完成回复读取。
 func (tb *txnBatcher) Dispatch() error {
 	if tb.err != nil {
 		return tb.err
 	}
+	if tb.watch != nil {
+		tb.watchOnce.Do(func() { tb.watchedReplies, tb.watchedErr = tb.execWatched() })
+		return tb.watchedErr
+	}
 	if tb.node == nil || len(tb.cmds) == 0 || tb.request != nil {
 		return nil
 	}
-
 	return tb.dispatchToNode()
 }
 
@@ -120,6 +175,12 @@ func (tb *txnBatcher) dispatchToNode() error {
 // Receive 等待事务回复并处理可能的 MOVED/ASK 重定向。
 // 与旧实现不同，当前版本不再自己持有连接，而是等待 nodePipelineRequest 回填结果。
 func (tb *txnBatcher) Receive() ([]interface{}, error) {
+	if tb.watch != nil {
+		if err := tb.Dispatch(); err != nil {
+			return nil, err
+		}
+		return tb.watchedReplies, tb.watchedErr
+	}
 	if tb.err != nil {
 		return nil, tb.err
 	}
@@ -137,7 +198,7 @@ func (tb *txnBatcher) Receive() ([]interface{}, error) {
 		tb.request = nil
 		if err == nil {
 			if err := common.CheckTxnRepliesError(replies, len(tb.cmds)); err != nil {
-				return nil, err
+				return nil, &common.TxnReplyError{Replies: replies, Cause: err}
 			}
 			return replies, nil
 		}
@@ -205,17 +266,16 @@ func (tb *txnBatcher) receiveOnce(conn *redisConn) ([]interface{}, error) {
 		}
 
 		// 重定向可能直接出现在某条事务回复上，也可能嵌在 EXEC 数组里。
-		// 两种情况都意味着当前这次事务尝试整体无效，必须整笔重放。
+		// 顶层重定向未执行事务。EXEC 数组中可能已有成功的写入。
 		if redisErr, ok := txnRedirectError(reply); ok {
 			conn.shutdown()
 			return nil, redisErr
 		}
-		if execReplies, ok := reply.([]interface{}); ok {
-			for _, execReply := range execReplies {
-				if redisErr, ok := txnRedirectError(execReply); ok {
-					conn.shutdown()
-					return nil, redisErr
-				}
+
+		if items, ok := reply.([]interface{}); ok {
+			if moved, yes := tb.unexecutedRedirect(items); yes {
+				conn.shutdown()
+				return nil, moved
 			}
 		}
 
@@ -231,6 +291,29 @@ func (tb *txnBatcher) receiveOnce(conn *redisConn) ([]interface{}, error) {
 	// 后续重新走正常路由。
 	tb.asking = false
 	return replies, nil
+}
+
+// A proxy may wrap routing failures inside EXEC. Only retry when every
+// command returned the same redirect and its built-in implementation cannot
+// manufacture a redirect after side effects (scripts and modules can).
+func (tb *txnBatcher) unexecutedRedirect(items []interface{}) (common.RedisError, bool) {
+	if len(items) == 0 || len(items) != len(tb.cmds) {
+		return "", false
+	}
+	var redirect common.RedisError
+	for i, item := range items {
+		switch strings.ToUpper(tb.cmds[i]) {
+		case "SET", "GET", "DEL", "UNLINK", "INCR", "INCRBY", "DECR", "DECRBY", "HSET", "HDEL", "LPUSH", "RPUSH", "SADD", "SREM", "ZADD", "ZREM", "PEXPIRE", "PEXPIREAT":
+		default:
+			return "", false
+		}
+		next, ok := txnRedirectError(item)
+		if !ok || i > 0 && redirect != next {
+			return "", false
+		}
+		redirect = next
+	}
+	return redirect, true
 }
 
 // txnRedirectError 从原始回复中识别 MOVED/ASK。

@@ -23,11 +23,16 @@ func StartPusher(ctx context.Context, pushGateway string, jobName string, group 
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ticker.C:
 			case <-ctx.Done():
-			}
-			if err := pusher.Push(); err != nil {
-				log.Errorf("push metric to %s error : %v", pushGateway, err)
+				// A closed Done channel stays ready. Falling through would push in a tight loop.
+				return
+			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
+				if err := pusher.PushContext(ctx); err != nil && ctx.Err() == nil {
+					log.Errorf("push metric to %s error : %v", pushGateway, err)
+				}
 			}
 		}
 	}, nil)

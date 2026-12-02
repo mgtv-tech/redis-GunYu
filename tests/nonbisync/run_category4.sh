@@ -2,10 +2,9 @@
 set -eEuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-TMP_ROOT="${TMPDIR:-/tmp}/redisgunyu-nonbisync-cat4"
 source "${ROOT}/tests/nonbisync/lib/test_env.sh"
 source "${ROOT}/tests/lib/test_ports.sh"
-require_test_commands go redis-server redis-cli curl
+require_test_commands go redis-server redis-cli curl python3
 
 SCENARIOS="${SCENARIOS:-sync,pipeline}"
 test_ports_derive nonbisync-category4
@@ -15,6 +14,13 @@ if [[ -n "${REDIS_GUNYU_TEST_PORTS_DUMP:-}" ]]; then
   grep -oE '\$\{?[A-Z0-9_]+:-\$\(test_port_at [0-9]+\)\}?' "$0"     | grep -oE 'test_port_at [0-9]+' | awk -v base="${TEST_PORT_OFFSET}" '{print base + $2}' | sort -nu
   exit 0
 fi
+case "${SCENARIOS}" in
+  sync|pipeline|sync,pipeline|pipeline,sync) ;;
+  *) echo "unknown SCENARIOS for category4: ${SCENARIOS}" >&2; exit 2 ;;
+esac
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/redisgunyu-nonbisync-cat4.XXXXXX")
+echo "artifact_root=${TMP_ROOT}"
+REDIS_PIDS=()
 SYNC_SRC_BASE="${SYNC_SRC_BASE:-$(test_port_at 0)}"
 SYNC_DST_BASE="${SYNC_DST_BASE:-$(test_port_at 6)}"
 SYNC_HTTP_PORT="${SYNC_HTTP_PORT:-$(test_port_at 12)}"
@@ -119,15 +125,46 @@ capture_failure_diagnostics() {
   echo "failure_report=${report_file}" >&2
 }
 
+start_owned_cluster() {
+  local prefix=$1 port dir pid
+  shift
+  local addrs=()
+  for port in "$@"; do
+    dir="${TMP_ROOT}/${prefix}-${port}"
+    write_cluster_conf "${dir}" "${port}"
+    "${REDIS_SERVER_BIN}" "${dir}/redis.conf" --daemonize no &
+    pid=$!
+    REDIS_PIDS+=("${pid}")
+    echo "${pid}" > "${dir}/runner.pid"
+    wait_for_ping "${port}"
+    expect_eq "$(redis-cli -e -p "${port}" --raw info server | sed -n 's/^process_id:\([0-9]*\).*/\1/p')" "${pid}" "owned Redis on ${port}"
+    addrs+=("127.0.0.1:${port}")
+  done
+  redis-cli --cluster create "${addrs[@]}" --cluster-replicas 1 --cluster-yes >/dev/null
+  for port in "$@"; do wait_for_cluster_ok "${port}"; done
+  sleep 1
+}
+
+stop_owned_redis() {
+  local pid
+  for pid in "${REDIS_PIDS[@]:-}"; do stop_pid "${pid}"; done
+  REDIS_PIDS=()
+}
+
+start_case_syncer() {
+  CURRENT_LOG_FILE=$2
+  "${TMP_ROOT}/redisGunYu" -conf "$1" -cmd sync > "$2" 2>&1 &
+  SYNCER_PID=$!
+  echo "${SYNCER_PID}" > "$2.pid"
+  record_smoke_syncer_pid "${SYNCER_PID}"
+  wait_for_syncer "$3"
+}
+
 cleanup() {
   local code=$?
   set +e
   stop_pid "${SYNCER_PID:-}"
-  shutdown_ports \
-    "${SYNC_SRC_BASE}" "$((SYNC_SRC_BASE + 1))" "$((SYNC_SRC_BASE + 2))" "$((SYNC_SRC_BASE + 3))" "$((SYNC_SRC_BASE + 4))" "$((SYNC_SRC_BASE + 5))" \
-    "${SYNC_DST_BASE}" "$((SYNC_DST_BASE + 1))" "$((SYNC_DST_BASE + 2))" "$((SYNC_DST_BASE + 3))" "$((SYNC_DST_BASE + 4))" "$((SYNC_DST_BASE + 5))" \
-    "${PIPE_SRC_BASE}" "$((PIPE_SRC_BASE + 1))" "$((PIPE_SRC_BASE + 2))" "$((PIPE_SRC_BASE + 3))" "$((PIPE_SRC_BASE + 4))" "$((PIPE_SRC_BASE + 5))" \
-    "${PIPE_DST_BASE}" "$((PIPE_DST_BASE + 1))" "$((PIPE_DST_BASE + 2))" "$((PIPE_DST_BASE + 3))" "$((PIPE_DST_BASE + 4))" "$((PIPE_DST_BASE + 5))"
+  stop_owned_redis
   if [[ "${KEEP_TMP:-0}" != "1" && "${FORCE_KEEP_TMP}" != "1" ]]; then
     rm -rf "${TMP_ROOT}"
   fi
@@ -135,9 +172,6 @@ cleanup() {
 }
 trap 'capture_failure_diagnostics $?' ERR
 trap cleanup EXIT
-
-rm -rf "${TMP_ROOT}"
-mkdir -p "${TMP_ROOT}"
 
 key_name() {
   local prefix=$1
@@ -238,13 +272,13 @@ run_scenario() {
   CURRENT_DST_PORTS=("${dst_ports[@]}")
 
   echo "[category4] scenario=${name} mode=${mode}"
-  start_cluster_with_replicas "${REDIS_SERVER_BIN}" "${TMP_ROOT}" "${name}-src" "${src_ports[@]}"
-  start_cluster_with_replicas "${REDIS_SERVER_BIN}" "${TMP_ROOT}" "${name}-dst" "${dst_ports[@]}"
+  start_owned_cluster "${name}-src" "${src_ports[@]}"
+  start_owned_cluster "${name}-dst" "${dst_ports[@]}"
 
   conf_file="${TMP_ROOT}/${name}.yaml"
   write_syncer_conf "${conf_file}" "${http_port}" "${src_csv}" cluster "${dst_csv}" cluster "${TMP_ROOT}/${name}-store" "${mode}"
-  SYNCER_PID=$(start_syncer_process "${TMP_ROOT}" "${conf_file}" "${TMP_ROOT}/${name}.log")
-  wait_for_syncer "${http_port}"
+  if (echo >"/dev/tcp/127.0.0.1/${http_port}") 2>/dev/null; then echo "HTTP port ${http_port} occupied" >&2; return 1; fi
+  start_case_syncer "${conf_file}" "${TMP_ROOT}/${name}.log" "${http_port}"
   sleep 2
 
   source_master=$(find_first_master_port "${src_ports[@]}")
@@ -290,9 +324,23 @@ run_scenario() {
   assert_checkpoint_signals_cluster "${target_master}" "${dst_ports[@]}"
   assert_log_has_no_bisync_markers "${TMP_ROOT}/${name}.log"
 
+  local probe=("${ROOT}/tests/nonbisync/shard_backlog_failover.py" "${TMP_ROOT}/${name}-shard-restart.jsonl"
+               "${src_base}" "${dst_base}" "${prefix}:shard-restart")
+  python3 -B "${probe[@]}" seed
   stop_pid "${SYNCER_PID}"
   SYNCER_PID=""
-  shutdown_ports "${src_ports[@]}" "${dst_ports[@]}"
+  python3 -B "${probe[@]}" promote
+  start_case_syncer "${conf_file}" "${TMP_ROOT}/${name}-mixed.log" "${http_port}"
+  python3 -B "${probe[@]}" mixed "${CURRENT_LOG_FILE}"
+  stop_pid "${SYNCER_PID}"
+  SYNCER_PID=""
+  python3 -B "${probe[@]}" short-outage
+  start_case_syncer "${conf_file}" "${TMP_ROOT}/${name}-partial.log" "${http_port}"
+  python3 -B "${probe[@]}" recovered "${CURRENT_LOG_FILE}"
+  assert_no_bisync_metadata_cluster "${dst_ports[@]}"
+  stop_pid "${SYNCER_PID}"
+  SYNCER_PID=""
+  stop_owned_redis
 
   echo "prefix=${prefix}"
   echo "log=${TMP_ROOT}/${name}.log"

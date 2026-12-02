@@ -145,6 +145,7 @@ set +e
   TEST_REDIS_CLUSTER_ADDR="127.0.0.1:${CLUSTER_PORTS[0]}" \
   TEST_REDIS_CLUSTER_MASTER_ADDR="${MASTER_ADDR}" \
   TEST_REDIS_CLUSTER_REPLICA_ADDR="${REPLICA_ADDR}" \
+  TEST_REDIS_STANDALONE_PIDFILE="${REDIS_ROOT}/standalone-${STANDALONE_PORT}/redis.pid" \
   TEST_REDIS_STANDALONE_ADDR="127.0.0.1:${STANDALONE_PORT}" \
   TEST_REDIS_CLUSTER_VERSION="${REDIS_VERSION}" \
   go test -json -tags=integration -count=1 "${PACKAGES[@]}"
@@ -156,12 +157,19 @@ GATE_ARGS=(
   -input "${RESULT_ROOT}/go-test.jsonl"
   -json-output "${RESULT_ROOT}/gate.json"
   -markdown-output "${RESULT_ROOT}/summary.md"
+  -require-test TestHTTPStorageGCProtectsRecoveryPoint
+  -require-test TestHTTPStorageGCProtectsRecoveryPoint/standalone_active_fresh_and_stale
+  -require-test TestHTTPFullSyncScopesCheckpointReset
+  -require-test TestHTTPFullSyncScopesCheckpointReset/selected_only_no_flush
   -require-test TestMigration
   -require-test TestRegistry
   -require-test TestCampaign
   -require-test TestGetRedisRoleOnlineRealCluster
 	-require-test TestSentinelDiscoveryFallbackAuthenticationAndFailover
   -require-test TestCheckRepliesWithRealRedis
+  -require-test TestStreamGroupResumesAfterRDBRestore/restore_enabled
+  -require-test TestStreamGroupResumesAfterRDBRestore/commands
+  -require-test TestStreamGroupResumesAfterRDBRestore/bad_format_fallback
 )
 for package in "${PACKAGES[@]}"; do
   package=${package#./}

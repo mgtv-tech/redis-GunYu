@@ -71,7 +71,7 @@ func TestBuildBisyncReplayUnitSingleSlot(t *testing.T) {
 	}
 }
 
-func TestScheme1StartPointSkipsSlotScanWhenCheckpointEmpty(t *testing.T) {
+func TestScheme1StartPointVerifiesSlotMetadataWhenCheckpointEmpty(t *testing.T) {
 	cli := &countingNamespaceRedis{fakeNamespaceRedis: newFakeNamespaceRedis()}
 	checkpointName := "redis-gunyu-checkpoint-bisync:test-empty"
 	if _, err := cli.Do("hset", checkpointName, "bisync_mode", string(checkpoint.BisyncModeSync)); err != nil {
@@ -102,8 +102,8 @@ func TestScheme1StartPointSkipsSlotScanWhenCheckpointEmpty(t *testing.T) {
 	if seq != 0 {
 		t.Fatalf("unexpected bisync sequence: got %d want 0", seq)
 	}
-	if cli.batcherCalls != 0 {
-		t.Fatalf("expected empty checkpoint namespace to skip slot scan, got %d batcher calls", cli.batcherCalls)
+	if cli.batcherCalls == 0 {
+		t.Fatal("expected a slot scan for surviving metadata before declaring namespace empty")
 	}
 }
 
@@ -253,7 +253,7 @@ func TestBisyncPipelineStartPointUsesNewerRootCheckpointOverStaleFrontier(t *tes
 	}
 }
 
-func TestBisyncPipelineStartPointFastPathUsesInMemoryFrontierAfterCachedMiss(t *testing.T) {
+func TestBisyncPipelineStartPointRechecksJournalAfterRootOnlyRecovery(t *testing.T) {
 	cli := &countingNamespaceRedis{fakeNamespaceRedis: newFakeNamespaceRedis()}
 	checkpointName := "redis-gunyu-checkpoint-bisync:test-pipeline-cached-miss"
 	runID := "run-a"
@@ -289,6 +289,11 @@ func TestBisyncPipelineStartPointFastPathUsesInMemoryFrontierAfterCachedMiss(t *
 		t.Fatalf("expected first frontier miss to scan recovery metadata")
 	}
 
+	record := &checkpoint.BisyncCommitRecord{Key: checkpoint.BisyncCommitRecordKey(checkpointName, checkpoint.BisyncSlotTag(0), 1), RunID: runID, Generation: 1, UnitSeq: 1, StartOffset: 500, EndOffset: 600}
+	seedFakeNamespaceHash(t, cli.fakeNamespaceRedis, record.Key, record.HashArgs())
+	if _, err := cli.Do("zadd", checkpoint.BisyncCommitIndexKey(checkpointName, checkpoint.BisyncSlotTag(0)), 1, record.Key); err != nil {
+		t.Fatal(err)
+	}
 	ro.bisyncSeq.Store(7)
 	ro.bisyncOffset.Store(700)
 
@@ -297,17 +302,17 @@ func TestBisyncPipelineStartPointFastPathUsesInMemoryFrontierAfterCachedMiss(t *
 		t.Fatalf("second bisync startpoint failed: %v", err)
 	}
 	if !ok {
-		t.Fatalf("expected cached miss fast path to return a recovery startpoint")
+		t.Fatalf("expected recovery startpoint")
 	}
-	if sp.RunId != runID || sp.Offset != 700 || seq != 7 {
-		t.Fatalf("expected in-memory frontier fast path, got sp=%+v seq=%d", sp, seq)
+	if sp.RunId != runID || sp.Offset != 600 || seq != 1 {
+		t.Fatalf("expected newly persisted journal, got sp=%+v seq=%d", sp, seq)
 	}
-	if cli.batcherCalls != firstBatchers {
-		t.Fatalf("expected cached miss fast path to skip recovery scan, batchers %d -> %d", firstBatchers, cli.batcherCalls)
+	if cli.batcherCalls <= firstBatchers {
+		t.Fatalf("expected new recovery scan, batchers %d -> %d", firstBatchers, cli.batcherCalls)
 	}
 }
 
-func TestBisyncPipelineStartPointFastPathFallsBackToRootWithoutInMemoryProgress(t *testing.T) {
+func TestBisyncPipelineStartPointReturnsRootAfterRepeatedEmptyJournal(t *testing.T) {
 	cli := &countingNamespaceRedis{fakeNamespaceRedis: newFakeNamespaceRedis()}
 	checkpointName := "redis-gunyu-checkpoint-bisync:test-pipeline-cached-root"
 	runID := "run-a"
@@ -344,13 +349,13 @@ func TestBisyncPipelineStartPointFastPathFallsBackToRootWithoutInMemoryProgress(
 		t.Fatalf("second bisync startpoint failed: %v", err)
 	}
 	if !ok {
-		t.Fatalf("expected cached miss fast path to return a recovery startpoint")
+		t.Fatalf("expected recovery startpoint")
 	}
 	if sp.RunId != runID || sp.Offset != 500 || seq != 0 {
 		t.Fatalf("expected root fallback on cached miss without in-memory progress, got sp=%+v seq=%d", sp, seq)
 	}
-	if cli.batcherCalls != firstBatchers {
-		t.Fatalf("expected cached miss root fallback to skip recovery scan, batchers %d -> %d", firstBatchers, cli.batcherCalls)
+	if cli.batcherCalls <= firstBatchers {
+		t.Fatalf("expected recovery scan, batchers %d -> %d", firstBatchers, cli.batcherCalls)
 	}
 }
 
@@ -422,8 +427,68 @@ func TestBisyncPipelineStartPointCleansRecoveredCommitJournal(t *testing.T) {
 	if len(cli.zsets[indexKey]) != 0 {
 		t.Fatalf("expected recovered commit index to be deleted")
 	}
+	gcFrontierKey := checkpoint.BisyncGCFrontierKey(checkpointName, slotTag)
+	if len(cli.hashes[gcFrontierKey]) == 0 {
+		t.Fatalf("expected slot-local GC frontier to be saved")
+	}
+	for _, key := range []string{gcFrontierKey, recordKey, indexKey} {
+		if got := redispkg.KeyToSlot(key); got != 0 {
+			t.Fatalf("expected GC transaction key %q in slot 0, got %d", key, got)
+		}
+	}
 	if len(cli.hashes[snapshotKey]) == 0 {
 		t.Fatalf("expected frontier snapshot to remain after cleanup")
+	}
+}
+
+func TestBisyncPipelineStartPointUsesGCFrontierAfterGlobalFrontierRollback(t *testing.T) {
+	cli := newFakeNamespaceRedis()
+	checkpointName := "redis-gunyu-checkpoint-bisync:test-pipeline-gc-frontier"
+	runID := "run-a"
+	if err := checkpoint.SetCheckpoint(cli, &checkpoint.CheckpointInfo{
+		Key:     checkpointName,
+		RunId:   runID,
+		Offset:  50,
+		Version: config.Version,
+	}); err != nil {
+		t.Fatalf("seed root checkpoint failed: %v", err)
+	}
+
+	seedFakeNamespaceHash(t, cli, checkpoint.BisyncFrontierKey(checkpointName), (&checkpoint.BisyncFrontierSnapshot{
+		Version: config.Version,
+		RunID:   runID,
+		UnitSeq: 1,
+		Offset:  100,
+		MTime:   1,
+	}).HashArgs())
+	seedFakeNamespaceHash(t, cli, checkpoint.BisyncGCFrontierKey(checkpointName, checkpoint.BisyncSlotTag(0)), (&checkpoint.BisyncFrontierSnapshot{
+		Version: config.Version,
+		RunID:   runID,
+		UnitSeq: 3,
+		Offset:  300,
+		MTime:   3,
+	}).HashArgs())
+
+	ro := NewRedisOutput(RedisOutputConfig{
+		InputName:      "127.0.0.1:6379",
+		CheckpointName: checkpointName,
+		BisyncEnabled:  true,
+		ReplayMode:     config.ReplayModeParallel,
+		Redis:          config.RedisConfig{Type: config.RedisTypeStandalone},
+	})
+	ro.newRedisConn = func(context.Context) (redisclient.Redis, error) {
+		return cli, nil
+	}
+
+	sp, seq, ok, err := ro.bisyncStartPoint(context.Background(), []string{runID})
+	if err != nil {
+		t.Fatalf("bisync startpoint failed: %v", err)
+	}
+	if !ok {
+		t.Fatalf("expected GC frontier recovery startpoint")
+	}
+	if sp.RunId != runID || sp.Offset != 300 || seq != 3 {
+		t.Fatalf("expected slot-local GC frontier after global rollback, got sp=%+v seq=%d", sp, seq)
 	}
 }
 
@@ -576,9 +641,7 @@ func TestIsBisyncMirroredTransaction(t *testing.T) {
 		}},
 	}
 
-	if !isBisyncMirroredTransaction(cmds) {
-		t.Fatalf("expected mirrored transaction to be suppressed")
-	}
+	assertMirroredTransactionSuppressed(t, cmds)
 }
 
 func TestIsBisyncMirroredPipelineTransaction(t *testing.T) {
@@ -623,9 +686,7 @@ func TestIsBisyncMirroredPipelineTransaction(t *testing.T) {
 		}},
 	}
 
-	if !isBisyncMirroredTransaction(cmds) {
-		t.Fatalf("expected mirrored pipeline transaction to be suppressed")
-	}
+	assertMirroredTransactionSuppressed(t, cmds)
 }
 
 func TestParseAofReplayUnitsSuppressesMirroredTxn(t *testing.T) {
@@ -1165,7 +1226,12 @@ type fakeBisyncPipelineRedis struct {
 
 func (r *fakeBisyncPipelineRedis) Close() error { return nil }
 
-func (r *fakeBisyncPipelineRedis) Do(string, ...interface{}) (interface{}, error) { return "OK", nil }
+func (r *fakeBisyncPipelineRedis) Do(cmd string, args ...interface{}) (interface{}, error) {
+	if cmd == "hset" || cmd == "eval" {
+		return int64(1), nil
+	}
+	return "OK", nil
+}
 
 func (r *fakeBisyncPipelineRedis) Send(string, ...interface{}) error { return nil }
 
@@ -1216,6 +1282,8 @@ type fakeBisyncPipelineTxnBatcher struct {
 	redis      *fakeBisyncPipelineRedis
 	cmdCounter int
 }
+
+func (b *fakeBisyncPipelineTxnBatcher) WatchHashField(rediscommon.HashFieldWatch) error { return nil }
 
 func (b *fakeBisyncPipelineTxnBatcher) Put(string, ...interface{}) error {
 	b.cmdCounter++

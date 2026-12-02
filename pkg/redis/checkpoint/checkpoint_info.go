@@ -13,11 +13,13 @@ cp_name :
 */
 
 type CheckpointInfo struct {
-	Key     string
-	RunId   string
-	Version string
-	Offset  int64
-	Mtime   int64
+	Key              string
+	RunId            string
+	Version          string
+	Offset           int64
+	Mtime            int64
+	BisyncGeneration int64
+	BisyncRootRunID  string
 }
 
 const (

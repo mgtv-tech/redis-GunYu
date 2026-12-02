@@ -107,9 +107,7 @@ func (lp *Listpack) Next() []byte {
 		negmax = math.MaxUint64 // uint64_max
 		lp.p += lpEncodeBacklen(1 + 8)
 	} else {
-		uval = 12345678900000000 + uint64(fireByte)
-		negstart = math.MaxUint64
-		negmax = 0
+		panic(fmt.Errorf("invalid listpack element encoding: 0x%02x", fireByte))
 	}
 
 	/* We reach this code path only for integer encodings.
@@ -135,6 +133,11 @@ func (lp *Listpack) End() {
 	if last != 0xFF {
 		panic(fmt.Errorf("list pack, last byte is not 0xFF : %v", last))
 	}
+}
+
+// HasNext uses the terminator because a listpack can omit its element count.
+func (lp *Listpack) HasNext() bool {
+	return lp.data[lp.p] != 0xff
 }
 
 func (lp *Listpack) NextInteger() int64 {

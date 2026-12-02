@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -29,6 +30,12 @@ type snapshotConfig struct {
 }
 
 func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	flags.SetOutput(stderr)
 	var (
 		leftAddrs      string
 		leftType       string
@@ -47,61 +54,67 @@ func main() {
 		verbose        bool
 	)
 
-	flag.StringVar(&leftAddrs, "left-addrs", "", "comma-separated startup addresses for the left cluster")
-	flag.StringVar(&leftType, "left-type", "cluster", "left redis type: cluster or standalone")
-	flag.IntVar(&leftDB, "left-db", 0, "database index for standalone left redis")
-	flag.StringVar(&leftUser, "left-user", "", "username for the left redis")
-	flag.StringVar(&leftPassword, "left-password", "", "password for the left redis")
-	flag.BoolVar(&leftTLSEnable, "left-tls", false, "enable TLS for the left redis")
-	flag.StringVar(&rightAddrs, "right-addrs", "", "comma-separated startup addresses for the right cluster")
-	flag.StringVar(&rightType, "right-type", "cluster", "right redis type: cluster or standalone")
-	flag.IntVar(&rightDB, "right-db", 0, "database index for standalone right redis")
-	flag.StringVar(&rightUser, "right-user", "", "username for the right redis")
-	flag.StringVar(&rightPassword, "right-password", "", "password for the right redis")
-	flag.BoolVar(&rightTLSEnable, "right-tls", false, "enable TLS for the right redis")
-	flag.StringVar(&pattern, "pattern", "", "key pattern to compare")
-	flag.IntVar(&maxKeys, "max-keys", 0, "limit snapshot size to the first N sorted matching keys; 0 keeps all keys")
-	flag.BoolVar(&verbose, "verbose", false, "print every matching key")
-	flag.Parse()
+	flags.StringVar(&leftAddrs, "left-addrs", "", "comma-separated startup addresses for the left cluster")
+	flags.StringVar(&leftType, "left-type", "cluster", "left redis type: cluster or standalone")
+	flags.IntVar(&leftDB, "left-db", 0, "database index for standalone left redis")
+	flags.StringVar(&leftUser, "left-user", "", "username for the left redis")
+	flags.StringVar(&leftPassword, "left-password", "", "password for the left redis")
+	flags.BoolVar(&leftTLSEnable, "left-tls", false, "enable TLS for the left redis")
+	flags.StringVar(&rightAddrs, "right-addrs", "", "comma-separated startup addresses for the right cluster")
+	flags.StringVar(&rightType, "right-type", "cluster", "right redis type: cluster or standalone")
+	flags.IntVar(&rightDB, "right-db", 0, "database index for standalone right redis")
+	flags.StringVar(&rightUser, "right-user", "", "username for the right redis")
+	flags.StringVar(&rightPassword, "right-password", "", "password for the right redis")
+	flags.BoolVar(&rightTLSEnable, "right-tls", false, "enable TLS for the right redis")
+	flags.StringVar(&pattern, "pattern", "", "key pattern to compare")
+	flags.IntVar(&maxKeys, "max-keys", 0, "limit snapshot size to the first N sorted matching keys; 0 keeps all keys")
+	flags.BoolVar(&verbose, "verbose", false, "print every matching key")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
 
 	if leftAddrs == "" || rightAddrs == "" || pattern == "" {
-		fmt.Fprintln(os.Stderr, "left-addrs, right-addrs and pattern are required")
-		os.Exit(2)
+		fmt.Fprintln(stderr, "left-addrs, right-addrs and pattern are required")
+		return 2
 	}
 
 	leftCfg, err := newSnapshotConfig(splitAddrs(leftAddrs), leftType, leftDB, leftUser, leftPassword, leftTLSEnable, pattern, maxKeys)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid left config: %v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "invalid left config: %v\n", err)
+		return 2
 	}
 	rightCfg, err := newSnapshotConfig(splitAddrs(rightAddrs), rightType, rightDB, rightUser, rightPassword, rightTLSEnable, pattern, maxKeys)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid right config: %v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "invalid right config: %v\n", err)
+		return 2
 	}
 
 	left, err := snapshotRedis(leftCfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "snapshot left redis failed: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "snapshot left redis failed: %v\n", err)
+		return 1
 	}
 	right, err := snapshotRedis(rightCfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "snapshot right redis failed: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "snapshot right redis failed: %v\n", err)
+		return 1
 	}
 
 	if verbose {
-		printSnapshot("left", left)
-		printSnapshot("right", right)
+		printSnapshot(stdout, "left", left)
+		printSnapshot(stdout, "right", right)
 	}
 
 	if err := compareSnapshots(left, right); err != nil {
-		fmt.Fprintf(os.Stderr, "compare failed: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "compare failed: %v\n", err)
+		return 1
 	}
 
-	fmt.Printf("compare ok: pattern=%s keys=%d\n", pattern, len(left.keys))
+	fmt.Fprintf(stdout, "compare ok: pattern=%s keys=%d\n", pattern, len(left.keys))
+	return 0
 }
 
 func newSnapshotConfig(addrs []string, rawType string, db int, user string, password string, tlsEnable bool, pattern string, maxKeys int) (*snapshotConfig, error) {
@@ -546,14 +559,14 @@ func contains(items []string, want string) bool {
 	return false
 }
 
-func printSnapshot(name string, snap *clusterSnapshot) {
-	fmt.Printf("%s masters=%v keys=%d\n", name, snap.masters, len(snap.keys))
+func printSnapshot(out io.Writer, name string, snap *clusterSnapshot) {
+	fmt.Fprintf(out, "%s masters=%v keys=%d\n", name, snap.masters, len(snap.keys))
 	keys := make([]string, 0, len(snap.keys))
 	for key := range snap.keys {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		fmt.Printf("%s %s\n", name, key)
+		fmt.Fprintf(out, "%s %s\n", name, key)
 	}
 }

@@ -4,6 +4,7 @@ package cluster
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/mgtv-tech/redis-GunYu/config"
 	"github.com/mgtv-tech/redis-GunYu/pkg/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func isRedisAvailable(address string) bool {
@@ -213,6 +215,61 @@ func TestCampaign(t *testing.T) {
 				role1, err = elt1.Campaign(context.Background())
 				return err == nil && role1 == RoleLeader
 			}, 5*time.Second, 100*time.Millisecond)
+		})
+	}
+}
+
+func TestStaleResignPreservesSuccessor(t *testing.T) {
+	if os.Getenv("REQUIRE_REDIS_INTEGRATION") != "1" {
+		t.Skip("requires the owned Redis integration runner")
+	}
+	for _, tc := range []struct {
+		name      string
+		addrEnv   string
+		redisType config.RedisType
+	}{
+		{"standalone", "TEST_REDIS_ADDR", config.RedisTypeStandalone},
+		{"cluster", "TEST_REDIS_CLUSTER_ADDR", config.RedisTypeCluster},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := os.Getenv(tc.addrEnv)
+			require.NotEmpty(t, addr, tc.addrEnv)
+			requireRedisAvailable(t, addr)
+			ctx := context.Background()
+			cfg := config.RedisConfig{Addresses: []string{addr}, Type: tc.redisType}
+			first, err := NewRedisCluster(ctx, cfg, 30)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, first.Close()) })
+			second, err := NewRedisCluster(ctx, cfg, 30)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, second.Close()) })
+
+			key := fmt.Sprintf("/test/%s/%d/%d", t.Name(), os.Getpid(), time.Now().UnixNano())
+			a := first.NewElection(ctx, key, "A")
+			b := second.NewElection(ctx, key, "B")
+			t.Cleanup(func() {
+				_, err := second.(*redisCluster).redisCli.Do("DEL", key)
+				assert.NoError(t, err)
+			})
+
+			role, err := a.Campaign(ctx)
+			require.NoError(t, err)
+			require.Equal(t, RoleLeader, role)
+			role, err = b.Campaign(ctx)
+			require.NoError(t, err)
+			require.Equal(t, RoleFollower, role)
+			require.NoError(t, a.Resign(ctx))
+			role, err = b.Campaign(ctx)
+			require.NoError(t, err)
+			require.Equal(t, RoleLeader, role)
+
+			require.NoError(t, a.Resign(ctx))
+			info, err := b.Leader(ctx)
+			require.NoError(t, err, "B should remain the leader after A's stale resign")
+			require.Equal(t, RoleLeader, info.Role)
+			require.Equal(t, "B", info.Address)
+			require.ErrorIs(t, a.Renew(ctx), ErrNotLeader)
+			require.NoError(t, b.Renew(ctx))
 		})
 	}
 }

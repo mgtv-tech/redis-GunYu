@@ -225,7 +225,7 @@ func (cluster *Cluster) do(node *redisNode, cmd string, args ...interface{}) (in
 		if err == common.ErrNil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("Do failed[%v]", err)
+		return nil, fmt.Errorf("Do failed[%w]", err)
 	}
 	return cluster.handleReply(node, reply, cmd, args...)
 }

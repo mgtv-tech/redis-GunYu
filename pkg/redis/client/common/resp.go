@@ -80,6 +80,16 @@ func CheckRepliesError(replies []interface{}) error {
 	return nil
 }
 
+// TxnReplyError retains complete server replies for callers that must distinguish
+// a rejected command from an unknown outcome. Batch APIs still return nil data on error.
+type TxnReplyError struct {
+	Replies []interface{}
+	Cause   error
+}
+
+func (e *TxnReplyError) Error() string { return e.Cause.Error() }
+func (e *TxnReplyError) Unwrap() error { return e.Cause }
+
 func CheckTxnRepliesError(replies []interface{}, queued int) error {
 	if len(replies) != queued+2 {
 		return fmt.Errorf("unexpected txn reply count: got=%d want=%d", len(replies), queued+2)

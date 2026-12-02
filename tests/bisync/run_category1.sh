@@ -49,7 +49,7 @@ mkdir -p "${TMP_ROOT}"
 build_binaries() {
   echo "[1/8] building binaries"
   mkdir -p "${TMP_ROOT}/gocache"
-  (cd "${ROOT}" && GOCACHE="${TMP_ROOT}/gocache" go build -o "${TMP_ROOT}/redisGunYu" ./main.go)
+  build_test_syncer "${TMP_ROOT}"
   (cd "${ROOT}" && GOCACHE="${TMP_ROOT}/gocache" go build -o "${TMP_ROOT}/bisync_compare" ./tests/bisync/cmd/bisync_compare)
 }
 
@@ -193,8 +193,10 @@ start_syncers() {
 
   "${TMP_ROOT}/redisGunYu" -conf "${TMP_ROOT}/forward.yaml" -cmd sync >"${TMP_ROOT}/forward.log" 2>&1 &
   FWD_PID=$!
+  record_smoke_syncer_pid "${FWD_PID}"
   "${TMP_ROOT}/redisGunYu" -conf "${TMP_ROOT}/reverse.yaml" -cmd sync >"${TMP_ROOT}/reverse.log" 2>&1 &
   REV_PID=$!
+  record_smoke_syncer_pid "${REV_PID}"
 
   wait_for_syncer "${FWD_HTTP_PORT}"
   wait_for_syncer "${REV_HTTP_PORT}"

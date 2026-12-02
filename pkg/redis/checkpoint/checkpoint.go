@@ -27,25 +27,30 @@ func SetCheckpointHash(cli client.Redis, runId string, cpName string) error {
 	return redis.HSet(cli, config.CheckpointKeyHashKey, runId, cpName)
 }
 
-// returns checkpoint name, run id, error
+// GetCheckpointHash looks up the current run ID, then the optional previous ID.
+// If neither has a mapping, it returns two empty strings and a nil error.
 func GetCheckpointHash(cli client.Redis, runIds []string) (cpName string, runId string, err error) {
+	if len(runIds) == 0 || runIds[0] == "" {
+		return "", "", errors.New("get checkpoint hash: current run ID is empty")
+	}
 	err = redis.SelectDB(cli, 0)
 	if err != nil {
 		return
 	}
 
 	cpName, err = redis.HGet(cli, config.CheckpointKeyHashKey, runIds[0])
-	if err != nil && err != common.ErrNil {
+	if err != nil && !errors.Is(err, common.ErrNil) {
 		return
 	}
+	runId = runIds[0]
 	if len(cpName) == 0 && len(runIds) > 1 {
-		cpName, err = redis.HGet(cli, config.CheckpointKeyHashKey, runIds[1])
-		if err == common.ErrNil {
-			return "", "", nil
-		}
-		return cpName, runIds[1], err
+		runId = runIds[1]
+		cpName, err = redis.HGet(cli, config.CheckpointKeyHashKey, runId)
 	}
-	return cpName, runIds[0], err
+	if errors.Is(err, common.ErrNil) {
+		return "", "", nil
+	}
+	return cpName, runId, err
 }
 
 func NewBisyncCheckpointName() (string, error) {
@@ -109,6 +114,54 @@ func DelCheckpointHash(cli client.Redis, runId string) error {
 	return cli.Flush()
 }
 
+// Standalone bisync writers reserve their unit in DB 0. Check both recovery
+// families even for legacy namespaces whose mode marker has disappeared.
+// KEYS ends with the two slot-0 hashes, each containing metadata for one slot.
+const checkStandaloneBisyncPending = `
+redis.call('SELECT', 0)
+for i = #KEYS - 1, #KEYS do
+    for _, field in ipairs(redis.call('HKEYS', KEYS[i])) do
+        if string.find(field, '^` + ReplayPendingPrefix + `') then return 0 end
+    end
+end
+`
+
+// DelEmptyCheckpointHash removes an inactive alias only while its namespace has no live
+// root. Standalone Redis can check all populated databases in one script.
+func DelEmptyCheckpointHash(cli client.Redis, runID, namespace string) (bool, error) {
+	if cli.RedisType() == config.RedisTypeCluster {
+		// A slot-local acknowledgement can be published independently of both
+		// the namespace root and the alias. No cross-slot atomic check exists.
+		return false, nil
+	}
+	if err := redis.SelectDB(cli, 0); err != nil {
+		return false, err
+	}
+	const remove = checkStandaloneBisyncPending + `if redis.call('HGET', KEYS[1], ARGV[1]) ~= KEYS[2] then return 0 end
+local info = redis.call('INFO', 'keyspace')
+local checkedDB0 = false
+for line in string.gmatch(info, '[^\r\n]+') do
+    if line ~= '# Keyspace' then
+        local db = string.match(line, '^db(%d+):keys=%d+')
+        if not db then return redis.error_reply('invalid INFO keyspace') end
+        redis.call('SELECT', db)
+        if db == '0' then checkedDB0 = true end
+        local fields = redis.call('HMGET', KEYS[2], ARGV[2], ARGV[3], ARGV[4])
+        local run, offset, pending = unpack(fields, 1, 3)
+        local negative = offset and string.match(offset, '^%-0*[1-9]%d*$')
+        if pending or ((run or offset) and not negative) then return 0 end
+    end
+end
+if not checkedDB0 then return redis.error_reply('incomplete INFO keyspace') end
+redis.call('SELECT', 0)
+return redis.call('HDEL', KEYS[1], ARGV[1])`
+	tag := BisyncSlotTag(0)
+	n, err := common.Int64(cli.Do("eval", remove, 4, config.CheckpointKeyHashKey, namespace,
+		BisyncLatestCheckpointKey(namespace, tag), BisyncGCFrontierKey(namespace, tag),
+		runID, runID+CheckpointRunIdSuffix, runID+CheckpointOffsetSuffix, ReplayPendingPrefix+runID))
+	return n > 0, err
+}
+
 func GetAllCheckpointHash(cli client.Redis) ([]string, error) {
 	err := redis.SelectDB(cli, 0)
 	if err != nil {
@@ -136,46 +189,86 @@ func getDbMap(cli client.Redis) (map[int32]int64, error) {
 }
 
 func GetCheckpoint(cli client.Redis, checkpointName string, runIds []string) (*CheckpointInfo, int, error) {
-	mp, err := getDbMap(cli)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	cpi := &CheckpointInfo{
-		Key:     checkpointName,
-		RunId:   "?",
-		Offset:  -1,
-		Version: config.Version,
-	}
-
-	// @TODO resume current DB
-
-	var recDb int32
-	// get latest offset
-	for db := range mp {
-		tcpi, err := fetchCheckpoint(runIds, cli, int(db), checkpointName)
-		if err != nil {
-			return nil, 0, err
-		}
-
-		if (tcpi.Offset > cpi.Offset) ||
-			(tcpi.Offset == cpi.Offset && tcpi.Mtime > cpi.Mtime) {
-			recDb = db
-			*cpi = *tcpi
-		}
-	}
-
-	if cpi.RunId == "?" {
-		recDb = -1
-	}
-
-	return cpi, int(recDb), nil
+	cpi, recDb, _, err := getCheckpointWithMeta(cli, checkpointName, runIds)
+	return cpi, recDb, err
 }
 
-func fetchCheckpoint(runIds []string, cli client.Redis, db int, checkpointName string) (*CheckpointInfo, error) {
+type dbCheckpoint struct {
+	db     int
+	cpi    *CheckpointInfo
+	fields map[string]string
+}
+
+func getCheckpointWithMeta(cli client.Redis, checkpointName string, runIds []string) (*CheckpointInfo, int, bool, error) {
+	_, newest, bisync, err := scanCheckpoints(cli, checkpointName, runIds)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	// Bisync business transactions and their journals use DB 0. The last
+	// database in the keyspace map is arbitrary on standalone Redis.
+	if bisync {
+		if err := redis.SelectDB(cli, 0); err != nil {
+			return nil, 0, false, err
+		}
+	}
+	if !bisync && cli.RedisType() == config.RedisTypeCluster {
+		cp, err := loadOrdinarySlotCheckpoints(cli, checkpointName, runIds, newest.cpi)
+		return cp, 0, false, err
+	}
+	return newest.cpi, newest.db, bisync, nil
+}
+
+// Recovery and stale-copy GC must agree on the authoritative database, even
+// when a completed RDB starts a newer generation at a smaller offset.
+func scanCheckpoints(cli client.Redis, checkpointName string, runIds []string) ([]dbCheckpoint, dbCheckpoint, bool, error) {
+	dbs, err := getDbMap(cli)
+	if err != nil {
+		return nil, dbCheckpoint{}, false, err
+	}
+	bisync := strings.HasPrefix(checkpointName, BisyncCheckpointKeyPrefix+":")
+	entries := make([]dbCheckpoint, 0, len(dbs))
+	for db := range dbs {
+		entry, hasBisyncMode, err := fetchCheckpoint(runIds, cli, int(db), checkpointName)
+		if err != nil {
+			return nil, dbCheckpoint{}, false, err
+		}
+		bisync = bisync || hasBisyncMode
+		if entry.cpi.RunId != "?" {
+			entries = append(entries, entry)
+		}
+	}
+
+	newest := dbCheckpoint{db: -1, cpi: &CheckpointInfo{
+		Key: checkpointName, RunId: "?", Offset: -1, Version: config.Version,
+	}}
+	for _, entry := range entries {
+		a, b := entry.cpi, newest.cpi
+		newer := false
+		switch {
+		case a.Offset < 0 || b.Offset < 0:
+			newer = a.Offset > b.Offset || (a.Offset == b.Offset && a.Mtime > b.Mtime)
+		case bisync && a.BisyncGeneration != b.BisyncGeneration:
+			newer = a.BisyncGeneration > b.BisyncGeneration
+		case bisync && a.RunId != b.RunId:
+			newer = compareBisyncRunIDs(a.RunId, b.RunId, runIds) < 0
+		case a.Offset != b.Offset:
+			newer = a.Offset > b.Offset
+		case a.Mtime != b.Mtime:
+			newer = a.Mtime > b.Mtime
+		default:
+			newer = entry.db < newest.db
+		}
+		if newer {
+			newest = entry
+		}
+	}
+	return entries, newest, bisync, nil
+}
+
+func fetchCheckpoint(runIds []string, cli client.Redis, db int, checkpointName string) (dbCheckpoint, bool, error) {
 	err := redis.SelectDB(cli, uint32(db))
 	if err != nil {
-		return nil, err
+		return dbCheckpoint{}, false, err
 	}
 
 	cpi := &CheckpointInfo{
@@ -184,88 +277,69 @@ func fetchCheckpoint(runIds []string, cli client.Redis, db int, checkpointName s
 		Offset: -1,
 	}
 
-	// judge checkpoint exists
+	entry := dbCheckpoint{db: db, cpi: cpi}
 	if ok, err := common.Int64(cli.Do("exists", checkpointName)); err != nil || ok == 0 {
-		return cpi, err
+		return entry, false, err
 	}
 
-	// hgetall
-	if reply, err := cli.Do("hgetall", checkpointName); err != nil {
-		if errors.Is(err, common.ErrNil) {
-			return cpi, nil
-		}
-		return cpi, fmt.Errorf("hgetall checkpoint error : cp(%s), runId(%v), err(%w)", checkpointName, runIds, err)
-	} else {
-
-		replyList := reply.([]interface{})
-		// read line by line and parse the offset
-		for i := 0; i < len(replyList); i += 2 {
-			lineS, _ := common.String(replyList[i], nil)
-
-			matchId := strings.HasPrefix(lineS, runIds[0])
-			if !matchId && len(runIds) > 1 {
-				matchId = strings.HasPrefix(lineS, runIds[1])
-			}
-			if matchId {
-				if strings.Contains(lineS, CheckpointOffsetSuffix) {
-
-					cpi.Offset, err = common.Int64(replyList[i+1], nil)
-					if err != nil {
-						return nil, fmt.Errorf("parse offset(%v) of checkpoint(%s) error : error(%w), runid(%v)",
-							replyList[i+1], checkpointName, err, runIds)
-					}
-				}
-				if strings.Contains(lineS, CheckpointRunIdSuffix) {
-					cpi.RunId, err = common.String(replyList[i+1], nil)
-					if err != nil {
-						return nil, err
-					}
-				}
-				if strings.Contains(lineS, CheckpointVersionSuffix) {
-					cpi.Version, _ = common.String(replyList[i+1], nil)
-				}
-				if strings.Contains(lineS, CheckpointMtimeSuffix) {
-					cpi.Mtime, err = common.Int64(replyList[i+1], nil)
-					if err != nil {
-						return nil, fmt.Errorf("parse mtime(%v) of checkpoint(%s) error : error(%w), runid(%v)",
-							replyList[i+1], checkpointName, err, runIds)
-					}
-				}
-			}
+	reply, err := cli.Do("hgetall", checkpointName)
+	if errors.Is(err, common.ErrNil) {
+		return entry, false, nil
+	}
+	if err != nil {
+		return dbCheckpoint{}, false, fmt.Errorf("hgetall checkpoint error : cp(%s), runId(%v), err(%w)", checkpointName, runIds, err)
+	}
+	fields, err := common.StringMap(reply, nil)
+	if err != nil {
+		return dbCheckpoint{}, false, err
+	}
+	entry.fields = fields
+	for _, id := range runIds {
+		if pending := fields[ReplayPendingPrefix+id]; pending != "" {
+			return dbCheckpoint{}, false, fmt.Errorf("unconfirmed replay in DB %d checkpoint %s: %s", db, checkpointName, pending)
 		}
 	}
-	return cpi, nil
+	hasBisyncMode := fields[bisyncNamespaceFieldMode] != ""
+	for _, id := range runIds {
+		if id == "" || fields[id+CheckpointRunIdSuffix] != id {
+			continue
+		}
+		offset, hasOffset := fields[id+CheckpointOffsetSuffix]
+		if !hasOffset && !hasBisyncMode && !strings.HasPrefix(checkpointName, BisyncCheckpointKeyPrefix+":") {
+			// Ordinary non-transaction replay can persist runid/version
+			// before its separate offset write reaches this database.
+			continue
+		}
+		cpi.RunId = id
+		cpi.Version = fields[id+CheckpointVersionSuffix]
+		cpi.Offset, err = strconv.ParseInt(offset, 10, 64)
+		if err != nil {
+			return dbCheckpoint{}, false, fmt.Errorf("parse offset for checkpoint %s run ID %s: %w", checkpointName, id, err)
+		}
+		if raw := fields[id+CheckpointMtimeSuffix]; raw != "" {
+			cpi.Mtime, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return dbCheckpoint{}, false, err
+			}
+		}
+		cpi.BisyncRootRunID = fields[id+bisyncRootRunIDSuffix]
+		cpi.BisyncGeneration, err = parseBisyncGeneration(fields[id+bisyncGenerationSuffix])
+		if err != nil {
+			return dbCheckpoint{}, false, err
+		}
+		break
+	}
+	return entry, hasBisyncMode, nil
 }
 
-// clear checkpoint of dbs
-func DelCheckpoint(cli client.Redis, checkpointName string, runId string) error {
-	mp, err := getDbMap(cli)
-	if err != nil {
-		return err
-	}
-
-	cpi := CheckpointInfo{
-		Key:   checkpointName,
-		RunId: runId,
-	}
-
-	for db := range mp {
-		err := redis.SelectDB(cli, uint32(db))
-		if err != nil {
-			return err
-		}
-
-		if _, err := cli.Do("hdel", checkpointName, cpi.RunIdKey(), cpi.OffsetKey(), cpi.VersionKey(), cpi.MTimeKey()); err != nil {
-			return err
-		} else {
-			log.Infof("clear checkpoint : db(%d), cpName(%s), runId(%s)", db, checkpointName, runId)
-		}
-	}
-	return nil
+// DelCheckpoint clears one run ID from all its recovery locations.
+func DelCheckpoint(cli client.Redis, checkpointName, runID string) error {
+	_, err := DelCheckpointHistory(cli, checkpointName, []string{runID})
+	return err
 }
 
 func SetCheckpoint(cli client.Redis, cp *CheckpointInfo) error {
-	kvs := []interface{}{cp.Key, cp.MTimeKey(), time.Now().UnixNano()}
+	kvs := []interface{}{cp.MTimeKey(), time.Now().UnixNano()}
 	if cp.RunId != "" {
 		kvs = append(kvs, cp.RunIdKey(), cp.RunId)
 	}
@@ -273,16 +347,12 @@ func SetCheckpoint(cli client.Redis, cp *CheckpointInfo) error {
 		kvs = append(kvs, cp.VersionKey(), cp.Version)
 	}
 
+	if cp.BisyncRootRunID != "" {
+		kvs = append(kvs, cp.RunId+bisyncRootRunIDSuffix, cp.BisyncRootRunID, cp.RunId+bisyncGenerationSuffix, cp.BisyncGeneration)
+	}
 	kvs = append(kvs, cp.OffsetKey(), strconv.FormatInt(cp.Offset, 10))
 
-	if len(kvs) > 0 {
-		_, err := cli.Do("hset", kvs...)
-		if err != nil {
-			return err
-		}
-		return nil
-	}
-	return nil
+	return redis.HSet(cli, cp.Key, kvs...)
 }
 
 // UpdateCheckpoint
@@ -309,14 +379,50 @@ func UpdateCheckpoint(outCli client.Redis, localCheckpoint string, ids []string)
 			Offset:  -1,
 			Version: config.Version,
 		}
-		if len(cpName) > 0 { // restore old checkpoint
-			cpKv, _, err = GetCheckpoint(outCli, cpName, ids)
+		isBisync := strings.HasPrefix(localCheckpoint, BisyncCheckpointKeyPrefix+":")
+		writeDB := 0
+		if cpName != "" {
+			var cpIsBisync bool
+			var db int
+			cpKv, db, cpIsBisync, err = getCheckpointWithMeta(outCli, cpName, ids)
 			if err != nil {
 				return err
+			}
+			if cpIsBisync && !isBisync && cpName != localCheckpoint {
+				return migrateBisyncToOrdinary(outCli, cpName, localCheckpoint, cpRunId, ids, cpKv, db)
+			}
+			isBisync = isBisync || cpIsBisync
+			if !isBisync && db >= 0 {
+				writeDB = db
 			}
 		}
 
 		oldId := cpKv.RunId
+		// A PSYNC alias change copies the same applied data. Preserve the
+		// original history even when renaming a pre-generation root.
+		if isBisync && cpKv.BisyncRootRunID == "" && oldId != "?" && oldId != "" {
+			cpKv.BisyncRootRunID = oldId
+			if cpName == localCheckpoint && oldId == id1 && cpRunId != id1 {
+				// A pre-generation binary may have copied the current root
+				// before it could switch the mapping. The mapped predecessor
+				// must confirm the same boundary before we assign its history.
+				previous, _, err := GetCheckpoint(outCli, cpName, []string{cpRunId})
+				if err != nil {
+					return err
+				}
+				if previous.RunId != cpRunId || previous.Offset < 0 || previous.Offset != cpKv.Offset || previous.BisyncGeneration != cpKv.BisyncGeneration {
+					return fmt.Errorf("%w: interrupted root rename: mapped %s at generation %d offset %d, current %s at generation %d offset %d",
+						ErrBisyncJournalGap, cpRunId, previous.BisyncGeneration, previous.Offset, id1, cpKv.BisyncGeneration, cpKv.Offset)
+				}
+				cpKv.BisyncRootRunID = previous.BisyncRootRunID
+				if cpKv.BisyncRootRunID == "" {
+					cpKv.BisyncRootRunID = cpRunId
+				}
+			}
+		}
+		if err := redis.SelectDB(outCli, uint32(writeDB)); err != nil {
+			return err
+		}
 		cpKv.Key = localCheckpoint
 		cpKv.RunId = id1
 		err = SetCheckpoint(outCli, cpKv)
@@ -328,13 +434,18 @@ func UpdateCheckpoint(outCli client.Redis, localCheckpoint string, ids []string)
 			return err
 		}
 
-		if len(oldId) > 0 && oldId != "?" {
+		if cpName == localCheckpoint && oldId == id1 && cpRunId != id1 {
+			// Retrying after the new root was written can already select id1.
+			// Retire the prior alias, preserving the newly confirmed root.
+			oldId = cpRunId
+		}
+		if len(oldId) > 0 && oldId != "?" && (cpName != localCheckpoint || oldId != id1) {
 			// delete old checkpoint
 			err = DelCheckpoint(outCli, cpName, oldId)
 			if err != nil {
 				return err
 			}
-			if oldId != id1 { // delete old runid from checkpoint hash
+			if oldId != id1 && oldId == cpRunId { // retire only the alias that selected this namespace
 				err = DelCheckpointHash(outCli, oldId)
 				if err != nil {
 					return err
@@ -345,48 +456,83 @@ func UpdateCheckpoint(outCli client.Redis, localCheckpoint string, ids []string)
 	return nil
 }
 
+func (cp *CheckpointInfo) removalFields() []string {
+	return []string{cp.RunIdKey(), cp.OffsetKey(), cp.VersionKey(), cp.MTimeKey(),
+		cp.RunId + bisyncRootRunIDSuffix, cp.RunId + bisyncGenerationSuffix}
+}
+
+// Compare the exact stored strings, including missing fields and offsets above
+// Lua's integer precision. A new replay reservation also protects the root.
+const deleteUnchangedRoot = `if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then return 0 end
+local fields = {}
+for i = 2, #ARGV, 3 do
+    local value = redis.call('HGET', KEYS[1], ARGV[i])
+    if ARGV[i+1] == '1' then
+        if value ~= ARGV[i+2] then return 0 end
+    elseif value then return 0 end
+    fields[#fields+1] = ARGV[i]
+end
+return redis.call('HDEL', KEYS[1], unpack(fields))`
+
+func (entry dbCheckpoint) deleteIfUnchanged(cli client.Redis, bisync bool) (bool, error) {
+	cp := entry.cpi
+	args := []interface{}{deleteUnchangedRoot, 1, cp.Key}
+	if bisync && cli.RedisType() != config.RedisTypeCluster {
+		const guarded = checkStandaloneBisyncPending + `redis.call('SELECT', table.remove(ARGV, 1))` + "\n" + deleteUnchangedRoot
+		tag := BisyncSlotTag(0)
+		args = []interface{}{guarded, 3, cp.Key, BisyncLatestCheckpointKey(cp.Key, tag), BisyncGCFrontierKey(cp.Key, tag), entry.db}
+	}
+	args = append(args, ReplayPendingPrefix+cp.RunId)
+	for _, field := range cp.removalFields() {
+		value, present := entry.fields[field]
+		flag := 0
+		if present {
+			flag = 1
+		}
+		args = append(args, field, flag, value)
+	}
+	n, err := common.Int64(cli.Do("eval", args...))
+	return n > 0, err
+}
+
 func DelStaleCheckpoint(cli client.Redis, checkpointName string, runId string, beforeNow time.Duration, exceptNewest bool) (int, int, error) {
-	mp, err := getDbMap(cli)
+	before := time.Now().Add(-beforeNow).UnixNano()
+	entries, newest, bisync, err := scanCheckpoints(cli, checkpointName, []string{runId})
 	if err != nil {
 		return 0, 0, err
 	}
 
-	before := time.Now().Add(-1 * beforeNow).UnixNano()
-	newest := int64(-2)
-	var newestDb int32
-	cpis := []*CheckpointInfo{}
-	dbs := []int32{}
-	for db := range mp {
-		cpi, err := fetchCheckpoint([]string{runId}, cli, int(db), checkpointName)
-		if err != nil {
-			return 0, 0, err
-		}
-		if cpi.Offset > newest {
-			newest = cpi.Offset
-			newestDb = db
-		}
-		if cpi.Offset > 0 {
-			cpis = append(cpis, cpi)
-			dbs = append(dbs, db)
+	copies := entries[:0]
+	for _, entry := range entries {
+		if entry.cpi.Offset >= 0 {
+			copies = append(copies, entry)
 		}
 	}
-
 	deleted := 0
-	for i, db := range dbs {
-		cpi := cpis[i]
-		if (db == newestDb && exceptNewest) || cpi.Mtime > before {
+	for _, entry := range copies {
+		cpi, db := entry.cpi, entry.db
+		// Active bisync writers publish roots in DB 0. A completed RDB can
+		// replace an older DB 0 copy between this scan and HDEL.
+		keepActiveRoot := exceptNewest && (db == newest.db || bisync && db == 0)
+		if keepActiveRoot || cpi.Mtime > before {
 			continue
 		}
 		if err := redis.SelectDB(cli, uint32(db)); err != nil {
-			return len(dbs), deleted, fmt.Errorf("select db error : err(%w), db(%d)", err, db)
+			return len(copies), deleted, fmt.Errorf("select db error : err(%w), db(%d)", err, db)
 		}
 
-		if _, err := cli.Do("hdel", checkpointName, cpi.RunIdKey(), cpi.OffsetKey(), cpi.VersionKey(), cpi.MTimeKey()); err != nil {
-			return len(dbs), deleted, err
-		} else {
+		removed, err := entry.deleteIfUnchanged(cli, bisync)
+		if err != nil {
+			return len(copies), deleted, fmt.Errorf("GC DB%d checkpoint %s run ID %s: %w", db, checkpointName, runId, err)
+		}
+		if removed {
 			deleted++
-			log.Infof("del lagacy checkpoint : db(%d), checkpoint(%+v)", db, cpi)
+			log.Infof("deleted stale checkpoint: db(%d), checkpoint(%+v)", db, cpi)
 		}
 	}
-	return len(dbs), deleted, nil
+	if !exceptNewest && !bisync && cli.RedisType() == config.RedisTypeCluster {
+		total, removed, e := deleteOrdinarySlotCopies(cli, checkpointName, runId, before)
+		return len(copies) + total, deleted + removed, e
+	}
+	return len(copies), deleted, nil
 }

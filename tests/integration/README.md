@@ -60,9 +60,38 @@ pull-request workflow runs this gate on both Ubuntu and macOS.
   tests with `-count=1`. The Sentinel client integration test additionally
   creates and cleans up its own 3-Sentinel/1-master/2-replica topology. Missing
   or skipped tests are rejected using `testjson_gate`.
+- Run `bash tests/integration/run_cluster_integration.sh topology` to exercise
+  failover and writes during slot migration on a disposable cluster. Run
+  `bash tests/integration/run_cluster_integration.sh workload` to check the
+  workload and comparison CLIs against two disposable clusters. Each mode
+  requires its named tests to run and records the results and cleanup status.
 - `run_e2e_smoke.sh` runs representative standalone resume, cluster pipeline,
   Sentinel source/target failover, two-GunYu Sentinel handover, bidirectional
-  sync, and bidirectional pipeline resume cases on dynamic ports.
+  sync, and bidirectional pipeline resume cases on dynamic ports. Set
+  `SMOKE_COVERAGE=1` to build GunYu with Go coverage and collect each case in
+  its own `covdata/` directory. Each case exports `coverage.out` and records
+  each started GunYu PID as `collected` or `missing` in `coverage-pids.tsv`.
+  A force-killed process may be missing. A case with no covered statements
+  fails the collection gate. Use a fresh run ID for each collection.
+- `run_sentinel_e2e.sh` also stops GunYu while Sentinel promotes a source
+  replica. It reads the pre-promotion write on that replica, records both
+  replication IDs, and checks partial PSYNC, the new checkpoint, and ordered
+  delivery after restarting GunYu with its existing store. A second outage
+  promotes the target replica after it has received the original checkpoint
+  and seed data. Both target nodes must converge on the ordered writes and
+  preserve a target-only key after GunYu resumes from that exact offset.
+  Two further outages promote both endpoints, first source-before-target and
+  then target-before-source. Writes between the promotions, exact AOF replay
+  offsets and source PSYNC counters are checked for each order.
+- `run_sentinel_ha_competition.sh` also restarts a paused GunYu follower,
+  kills the incumbent and promotes a source replica while its successor is
+  still paused. The successor must resume from the frozen checkpoint, deliver
+  the writes made on both source masters, and advance the new checkpoint.
+  A further case submits a target Sentinel promotion, stops the incumbent
+  before waiting for either election to finish, and checks the surviving
+  GunYu process against the checkpoint confirmed on the target candidate.
+  Both target nodes must eventually hold all five events and the exact counter.
+  Set `SENTINEL_REPLAY_MODE=sync` or `pipeline` for either Sentinel runner.
 - `run_nightly.sh` dispatches the core, resilience, security, module, and
   external-cluster suites selected with `NIGHTLY_SUITE`. The etcd suite is not
   part of any default aggregate; it requires `NIGHTLY_SUITE=etcd` together with

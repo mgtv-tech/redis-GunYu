@@ -3,7 +3,6 @@ package sync
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -28,12 +27,13 @@ type WaitCloser interface {
 
 type waitCloser struct {
 	sync.RWMutex
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closed    atomic.Bool
+	ctx    context.Context
+	cancel context.CancelFunc
+	// A parent cancels the derived context before its child necessarily records a cause.
+	// This channel closes only after this WaitCloser has recorded its own cause.
+	closed    chan struct{}
 	stopFun   func(error)
 	err       error
-	p         WaitCloser
 	waitGroup sync.WaitGroup
 }
 
@@ -50,9 +50,13 @@ func NewWaitNotifier() WaitNotifier {
 }
 
 func NewWaitCloser(stopFun func(error)) WaitCloser {
-	ctx, cancel := context.WithCancel(context.Background())
+	return newWaitCloser(context.Background(), stopFun)
+}
+
+func newWaitCloser(parent context.Context, stopFun func(error)) *waitCloser {
+	ctx, cancel := context.WithCancel(parent)
 	return &waitCloser{
-		//wait:    make(chan struct{}),
+		closed:  make(chan struct{}),
 		stopFun: stopFun,
 		ctx:     ctx,
 		cancel:  cancel,
@@ -60,47 +64,38 @@ func NewWaitCloser(stopFun func(error)) WaitCloser {
 }
 
 func NewWaitCloserFromParent(p WaitCloser, stopFun func(error)) WaitCloser {
-	ctx, cancel := context.WithCancel(p.Context())
-	wc := &waitCloser{
-		ctx:     ctx,
-		cancel:  cancel,
-		stopFun: stopFun,
-		p:       p,
+	wc := newWaitCloser(p.Context(), stopFun)
+	done := p.Done()
+	if parent, ok := p.(*waitCloser); ok {
+		done = parent.closed
 	}
-
-	SafeGo(func() {
-		select {
-		case <-p.Done():
-			wc.Close(p.Error())
-		case <-wc.Done():
-		}
-		return
-	}, nil)
-
+	wc.watchParent(done, p.Error)
 	return wc
 }
 
 func NewWaitCloserFromContext(pctx context.Context, stopFun func(error)) WaitCloser {
-	ctx, cancel := context.WithCancel(pctx)
-	wc := &waitCloser{
-		ctx:     ctx,
-		cancel:  cancel,
-		stopFun: stopFun,
-	}
-
-	SafeGo(func() {
-		select {
-		case <-pctx.Done():
-			wc.Close(pctx.Err())
-		case <-wc.Done():
-		}
-	}, nil)
-
+	wc := newWaitCloser(pctx, stopFun)
+	wc.watchParent(pctx.Done(), pctx.Err)
 	return wc
 }
 
+func (wc *waitCloser) watchParent(done <-chan struct{}, cause func() error) {
+	SafeGo(func() {
+		select {
+		case <-done:
+			wc.Close(cause())
+		case <-wc.closed:
+		}
+	}, nil)
+}
+
 func (w *waitCloser) IsClosed() bool {
-	return w.closed.Load()
+	select {
+	case <-w.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 func (w *waitCloser) WgAdd(delta int) {
@@ -138,18 +133,19 @@ func (w *waitCloser) Error() (err error) {
 }
 
 func (w *waitCloser) Close(err error) bool {
-	if w.closed.CompareAndSwap(false, true) {
-		w.Lock()
-		w.err = err
+	w.Lock()
+	if w.IsClosed() {
 		w.Unlock()
-		if w.stopFun != nil {
-			w.stopFun(err)
-		}
-		w.cancel()
-		return true
+		return false
 	}
-
-	return false
+	w.err = err
+	close(w.closed)
+	w.Unlock()
+	if w.stopFun != nil {
+		w.stopFun(err)
+	}
+	w.cancel()
+	return true
 }
 
 func (w *waitCloser) Context() context.Context {

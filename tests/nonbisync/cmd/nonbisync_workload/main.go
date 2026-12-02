@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/mgtv-tech/redis-GunYu/config"
 	redisclient "github.com/mgtv-tech/redis-GunYu/pkg/redis/client"
+	"github.com/mgtv-tech/redis-GunYu/pkg/redis/client/common"
+	"github.com/mgtv-tech/redis-GunYu/tests/internal/workload"
 )
 
 type workloadSummary struct {
@@ -49,6 +52,12 @@ type clusterWriter struct {
 const writeMaxAttempts = 6
 
 func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	flags.SetOutput(stderr)
 	var (
 		scenario       string
 		addrs          string
@@ -66,35 +75,40 @@ func main() {
 		workers        int
 	)
 
-	flag.StringVar(&scenario, "scenario", "", "workload scenario: rich or soak")
-	flag.StringVar(&addrs, "addrs", "", "comma-separated startup addresses for the source cluster")
-	flag.StringVar(&prefix, "prefix", "", "key prefix used for this run")
-	flag.StringVar(&reportJSON, "report-json", "", "optional path to write a JSON summary")
-	flag.DurationVar(&soakDuration, "duration", 3*time.Minute, "duration for soak scenario")
-	flag.IntVar(&keySpace, "key-space", 32, "rich key set count or rolling key space for soak scenario")
-	flag.IntVar(&bigStringBytes, "big-string-bytes", 1<<20, "large string size in bytes")
-	flag.DurationVar(&throttle, "throttle", 0, "optional sleep between soak iterations")
-	flag.IntVar(&boundaryEvery, "boundary-every", 0, "write stable boundary data every N soak iterations; 0 disables it")
-	flag.IntVar(&volatileEvery, "volatile-every", 0, "write volatile TTL boundary data every N soak iterations; 0 disables it")
-	flag.IntVar(&txnEvery, "txn-every", 0, "write a same-slot MULTI/EXEC transaction every N soak iterations; 0 disables it")
-	flag.IntVar(&scriptEvery, "script-every", 0, "write a script/function boundary set every N soak iterations; 0 disables it")
-	flag.IntVar(&targetQPS, "target-qps", 0, "combined command-per-second cap for soak scenario; 0 disables rate limiting")
-	flag.IntVar(&workers, "workers", 1, "number of concurrent source writers for soak scenario")
-	flag.Parse()
+	flags.StringVar(&scenario, "scenario", "", "workload scenario: rich or soak")
+	flags.StringVar(&addrs, "addrs", "", "comma-separated startup addresses for the source cluster")
+	flags.StringVar(&prefix, "prefix", "", "key prefix used for this run")
+	flags.StringVar(&reportJSON, "report-json", "", "optional path to write a JSON summary")
+	flags.DurationVar(&soakDuration, "duration", 3*time.Minute, "duration for soak scenario")
+	flags.IntVar(&keySpace, "key-space", 32, "rich key set count or rolling key space for soak scenario")
+	flags.IntVar(&bigStringBytes, "big-string-bytes", 1<<20, "large string size in bytes")
+	flags.DurationVar(&throttle, "throttle", 0, "optional sleep between soak iterations")
+	flags.IntVar(&boundaryEvery, "boundary-every", 0, "write stable boundary data every N soak iterations; 0 disables it")
+	flags.IntVar(&volatileEvery, "volatile-every", 0, "write volatile TTL boundary data every N soak iterations; 0 disables it")
+	flags.IntVar(&txnEvery, "txn-every", 0, "write a same-slot MULTI/EXEC transaction every N soak iterations; 0 disables it")
+	flags.IntVar(&scriptEvery, "script-every", 0, "write a script/function boundary set every N soak iterations; 0 disables it")
+	flags.IntVar(&targetQPS, "target-qps", 0, "combined command-per-second cap for soak scenario; 0 disables rate limiting")
+	flags.IntVar(&workers, "workers", 1, "number of concurrent source writers for soak scenario")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
 
 	if scenario == "" || addrs == "" || prefix == "" {
-		fmt.Fprintln(os.Stderr, "scenario, addrs and prefix are required")
-		os.Exit(2)
+		fmt.Fprintln(stderr, "scenario, addrs and prefix are required")
+		return 2
 	}
 	if keySpace <= 0 {
-		fmt.Fprintln(os.Stderr, "key-space must be > 0")
-		os.Exit(2)
+		fmt.Fprintln(stderr, "key-space must be > 0")
+		return 2
 	}
 
 	writer, err := newClusterWriter(splitAddrs(addrs))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "open source cluster failed: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "open source cluster failed: %v\n", err)
+		return 1
 	}
 	defer writer.close()
 
@@ -108,8 +122,8 @@ func main() {
 		err = fmt.Errorf("unsupported scenario %q", scenario)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "run workload failed: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "run workload failed: %v\n", err)
+		return 1
 	}
 
 	summary := workloadSummary{
@@ -121,16 +135,17 @@ func main() {
 	}
 	raw, err := json.MarshalIndent(summary, "", "  ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "marshal summary failed: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "marshal summary failed: %v\n", err)
+		return 1
 	}
 	if reportJSON != "" {
 		if err := os.WriteFile(reportJSON, raw, 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "write summary failed: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "write summary failed: %v\n", err)
+			return 1
 		}
 	}
-	fmt.Println(string(raw))
+	fmt.Fprintln(stdout, string(raw))
+	return 0
 }
 
 func newClusterWriter(addrs []string) (*clusterWriter, error) {
@@ -291,7 +306,6 @@ func runSoakConcurrent(baseWriter *clusterWriter, addrs []string, prefix string,
 	startedAt := time.Now()
 	deadline := startedAt.Add(duration)
 	errCh := make(chan error, workers)
-	doneCh := make(chan struct{})
 	var seq atomic.Int64
 	var wg sync.WaitGroup
 
@@ -322,19 +336,9 @@ func runSoakConcurrent(baseWriter *clusterWriter, addrs []string, prefix string,
 		}()
 	}
 
-	go func() {
-		wg.Wait()
-		close(doneCh)
-	}()
-
-	select {
-	case err := <-errCh:
-		cancel()
-		<-doneCh
-		return err
-	case <-doneCh:
-		return nil
-	}
+	wg.Wait()
+	close(errCh)
+	return <-errCh
 }
 
 func runSoak(w *clusterWriter, prefix string, duration time.Duration, keySpace int, largePayloadBytes int, throttle time.Duration, boundaryEvery, volatileEvery, txnEvery, scriptEvery int, targetQPS int) error {
@@ -472,7 +476,9 @@ func writeTxnSet(w *clusterWriter, prefix string, seq int) error {
 	keyBase := fmt.Sprintf("%s:stable:txn:%s:%06d", prefix, tag, seq)
 	var err error
 	for attempt := 0; attempt < writeMaxAttempts; attempt++ {
-		if err = execTxnSet(w, keyBase, seq); err == nil {
+		var queuedLocally bool
+		queuedLocally, err = workload.ExecTransaction(w.cli, keyBase, seq)
+		if err == nil {
 			w.stats.record("multi", keyBase+":string")
 			w.stats.record("set", keyBase+":string", keyBase+":string", fmt.Sprintf("txn:%06d", seq))
 			w.stats.record("hincrby", keyBase+":hash", keyBase+":hash", "counter", "1")
@@ -480,27 +486,12 @@ func writeTxnSet(w *clusterWriter, prefix string, seq int) error {
 			w.stats.record("exec", keyBase+":string")
 			return nil
 		}
-		if !isTransientWriteError(err) || attempt == writeMaxAttempts-1 {
+		if !queuedLocally || !isTransientWriteError(err) || attempt == writeMaxAttempts-1 {
 			return err
 		}
 		w.stats.addTransientRetry()
 		time.Sleep(writeRetryDelay(attempt))
 	}
-	return err
-}
-
-func execTxnSet(w *clusterWriter, keyBase string, seq int) error {
-	batcher := w.cli.NewTxnBatcher()
-	if err := batcher.Put("set", keyBase+":string", fmt.Sprintf("txn:%06d", seq)); err != nil {
-		return err
-	}
-	if err := batcher.Put("hincrby", keyBase+":hash", "counter", "1"); err != nil {
-		return err
-	}
-	if err := batcher.Put("rpush", keyBase+":list", fmt.Sprintf("txn-item:%06d", seq)); err != nil {
-		return err
-	}
-	_, err := batcher.Exec()
 	return err
 }
 
@@ -535,11 +526,22 @@ func (w *clusterWriter) do(cmd string, args ...interface{}) error {
 func (w *clusterWriter) exec(cmd string, key string, args ...interface{}) error {
 	var err error
 	for attempt := 0; attempt < writeMaxAttempts; attempt++ {
-		if _, err = w.cli.Do(cmd, args...); err == nil {
+		var reply interface{}
+		reply, err = w.cli.Do(cmd, args...)
+		if err == nil {
+			if rejected := common.CheckReplyError(reply); rejected != nil {
+				return fmt.Errorf("%s: %w", cmd, rejected)
+			}
 			w.stats.record(cmd, key, args...)
 			return nil
 		}
-		if !isTransientWriteError(err) || attempt == writeMaxAttempts-1 {
+		if !isTransientWriteError(err) {
+			return err
+		}
+		if !workload.CanRetryWrite(cmd, args, err) {
+			return fmt.Errorf("%s outcome unknown: %w", cmd, err)
+		}
+		if attempt == writeMaxAttempts-1 {
 			return err
 		}
 		w.stats.addTransientRetry()

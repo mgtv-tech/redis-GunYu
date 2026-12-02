@@ -91,6 +91,8 @@ curl -XPOST 'http://127.0.0.1:18001/syncer/pause?inputs=all'
 input 仍保持暂停，运行中的 input 会继续运行。在 HA 模式下，需要在每个允许
 复制的 GunYu 进程上恢复相应 input；follower 等待成为 leader 时也可以处于
 暂停或运行状态。之后发生 leader 切换时会保留该进程本地的状态。
+如果暂停中的 input 当选 leader，该 input 会等待显式 `resume`。
+旧 leader 仅重试该 input 的副本握手，其他 input 继续按原有角色同步。
 
 `initialPaused` 只影响新初始化的 input。省略此项或设为 `false` 时，GunYu
 保持默认行为并自动启动同步。停止进程应使用 `DELETE /` 接口；这不会代表后续
@@ -177,6 +179,12 @@ curl -XPOST 'http://http_server:port/syncer/fullsync?inputs=inputs&flushdb=yes'
 URL，查询参数：
 - inputs : 需要全量同步的源端redis IP和端口，如果所有源端都全量同步，则写成 inputs=all。如果多个源端IP+端口，则用逗号分隔。具体IP+端口可以通过`http://http_server:port/syncer/status`接口获取
 - flushdb ： 全量同步前，是否执行flushdb
+
+在 GunYu HA 部署中，对运行中的输入，可以向该输入的 leader 或 follower 发起全量同步。请求只作用于 `inputs` 指定的输入，其他输入继续按原有角色同步。HTTP 200 表示全量请求处理成功，业务数据随后随 RDB 回放和增量同步逐步收敛。
+
+启用 `initialPaused` 冷启动时，已当选的 leader 在首次恢复前也能受理该输入的全量请求，即使另一台 GunYu 在线。首次复制连接建立前，leader 从选中的源节点读取复制 ID，清理对应的本地历史和目标断点。输入保持暂停，显式 `resume` 后开始全量同步。如果本地历史清理失败，请求返回 HTTP 500，受影响的输入保持暂停，可重试全量请求。
+
+强制全量同步会暂时暂停选中的输入。断点清理先删除较早的副本和已被替代的别名，最后删除恢复所选的 DB 或槽副本。清理中断后，冷启动可读到原先的确认位置或已完成的全量重置。清理出错时返回 HTTP 500。若可以确定没有删除断点且未请求 flush，先前运行的输入会恢复。部分删除、删除回复丢失或带 flush 的请求失败时，选中的输入保持暂停。重试全量同步完成清理后，先前运行的输入会恢复，操作者原先暂停的输入保持暂停。
 
 flushdb=yes时，如果是部分源端进行全量同步，则要保证源和目的redis的slots能够一一对应，否则请全量同步所有的源端(inputs=all)
 

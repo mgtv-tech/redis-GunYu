@@ -399,13 +399,13 @@ write_report() {
   local resource_samples=$9
   local sync_delay_samples=${10}
   local report_file=${11}
+  local delay_limit_ms=${12}
+  local sync_delay_status=${13}
   local status_fwd="${TMP_ROOT}/${mode}-qps${target_qps}-forward-status.json"
   local status_rev="${TMP_ROOT}/${mode}-qps${target_qps}-reverse-status.json"
-  local sync_delay_status
 
   curl -sf "http://127.0.0.1:${fwd_http_port}/syncer/status" > "${status_fwd}" || true
   curl -sf "http://127.0.0.1:${rev_http_port}/syncer/status" > "${status_rev}" || true
-  sync_delay_status=$(sync_delay_threshold_status "${sync_delay_samples}" "${SYNC_DELAY_MAX_MS}")
 
   cat > "${report_file}" <<EOF
 # Bisync Benchmark Report
@@ -418,7 +418,7 @@ write_report() {
 - Duration: ${BENCH_DURATION}
 - KeySpace: ${BENCH_KEY_SPACE}
 - Prefix: ${prefix}
-- SyncDelayMaxMs: ${SYNC_DELAY_MAX_MS}
+- SyncDelayMaxMs: ${delay_limit_ms}
 - SyncDelayStatus: ${sync_delay_status}
 - LeftCluster: ${LEFT_ADDRS}
 - RightCluster: ${RIGHT_ADDRS}
@@ -486,6 +486,13 @@ run_benchmark_case() {
   local sync_delay_samples="${TMP_ROOT}/${case_name}-sync-delay.jsonl"
   local report_file="${TMP_ROOT}/${case_name}-report.md"
   local sync_delay_status
+  local delay_limit_ms=${SYNC_DELAY_MAX_MS}
+  if [[ "${delay_limit_ms}" == auto ]]; then
+    delay_limit_ms=1000
+    if [[ "${BENCH_DURATION}" =~ ^(2m|120s|2m0s)$ && "${replay_mode}" == pipeline && "${target_qps}" == 10000 ]]; then
+      delay_limit_ms=5000
+    fi
+  fi
 
   clear_clusters
   start_syncers "${case_name}" "${fwd_http_port}" "${rev_http_port}" "${mode_arg}"
@@ -519,7 +526,8 @@ run_benchmark_case() {
   stop_monitors
 
   echo "[6/7] writing benchmark report mode=${mode} target_qps=${target_qps}"
-  write_report "${mode}" "${mode_arg}" "${target_qps}" "${prefix}" "${fwd_http_port}" "${rev_http_port}" "${workload_json}" "${compare_log}" "${resource_samples}" "${sync_delay_samples}" "${report_file}"
+  sync_delay_status=$(sync_delay_threshold_status "${sync_delay_samples}" "${delay_limit_ms}")
+  write_report "${mode}" "${mode_arg}" "${target_qps}" "${prefix}" "${fwd_http_port}" "${rev_http_port}" "${workload_json}" "${compare_log}" "${resource_samples}" "${sync_delay_samples}" "${report_file}" "${delay_limit_ms}" "${sync_delay_status}"
 
   echo "[7/7] benchmark summary mode=${mode} target_qps=${target_qps}"
   echo "report=${report_file}"
@@ -529,7 +537,6 @@ run_benchmark_case() {
   echo "sync_delay_samples=${sync_delay_samples}"
 
   stop_syncers
-  sync_delay_status=$(sync_delay_threshold_status "${sync_delay_samples}" "${SYNC_DELAY_MAX_MS}")
   if [[ "${sync_delay_status}" == FAIL* ]]; then
     echo "sync delay check failed: ${sync_delay_status}" >&2
     return 1

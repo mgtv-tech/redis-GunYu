@@ -6,15 +6,19 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"math"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/mgtv-tech/redis-GunYu/pkg/common"
 	"github.com/mgtv-tech/redis-GunYu/pkg/digest"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/suite"
@@ -24,6 +28,136 @@ func TestLoaderHeaderAcceptsRDBVersion13(t *testing.T) {
 	l := NewLoader(bytes.NewReader(buildEmptyRDB(t, 13)))
 	if err := l.Header(); err != nil {
 		t.Fatalf("Header() failed for RDB version 13: %v", err)
+	}
+}
+
+func TestParseRdbContextStopsAfterConsumerCancellation(t *testing.T) {
+	// Use an unbuffered pipe so parsing cannot run ahead of the consumer.
+	body := bytes.Repeat([]byte{0, 1, 'k', 1, 'v'}, 32)
+	data := buildRDBPayload(t, 13, append(body, byte(RdbFlagEOF)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var read atomic.Int64
+	entries := ParseRdbContext(ctx, bytes.NewReader(data), &read, 0)
+	if entry := <-entries; entry == nil || string(entry.Key) != "k" {
+		t.Fatalf("unexpected first entry: %+v", entry)
+	}
+	cancel()
+	for remaining := 0; ; remaining++ {
+		select {
+		case _, open := <-entries:
+			if !open {
+				return
+			}
+			if remaining > 0 {
+				t.Fatal("parser continued past the in-flight entry after cancellation")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("parser did not close after cancellation")
+		}
+	}
+}
+
+func TestParseRdbStreamReportsCorruption(t *testing.T) {
+	stringPayload := func(value string) []byte {
+		var body bytes.Buffer
+		body.WriteByte(RdbTypeString)
+		writeRDBString(t, &body, "k")
+		writeRDBString(t, &body, value)
+		body.WriteByte(RdbFlagEOF)
+		return buildRDBPayload(t, 11, body.Bytes())
+	}
+	valid := stringPayload("v")
+	empty := buildEmptyRDB(t, 11)
+	longValue := stringPayload("vv")
+	cases := []struct {
+		name           string
+		source         []byte
+		damage         func([]byte) []byte
+		wantEvents     []string
+		wantCorrupted  bool
+		allowFinalDone bool
+	}{
+		{name: "valid_string", source: valid, wantEvents: []string{"k=v", "done"}},
+		{
+			name: "empty_zero_checksum", source: empty, wantEvents: []string{"done"},
+			damage: func(p []byte) []byte {
+				for i := len(p) - 8; i < len(p); i++ {
+					p[i] = 0
+				}
+				return p
+			},
+		},
+		{
+			name: "short_header", source: valid, wantEvents: []string{"error"}, wantCorrupted: true,
+			damage: func(p []byte) []byte { return p[:3] },
+		},
+		{
+			name: "truncated_value", source: longValue, wantEvents: []string{"error"},
+			damage: func(p []byte) []byte { return p[:len(p)-8-1-1] }, // Drop checksum, EOF, and the second value byte.
+		},
+		{
+			name: "truncated_footer", source: valid, wantEvents: []string{"k=v", "error"},
+			wantCorrupted: true, allowFinalDone: true,
+			damage: func(p []byte) []byte { return p[:len(p)-1] },
+		},
+		{
+			name: "flipped_checksum", source: valid, wantEvents: []string{"k=v", "error"},
+			wantCorrupted: true, allowFinalDone: true,
+			damage: func(p []byte) []byte {
+				p[len(p)-1] ^= 1
+				return p
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := append([]byte(nil), tc.source...)
+			if tc.damage != nil {
+				payload = tc.damage(payload)
+			}
+			pipe := ParseRdb(bytes.NewReader(payload), nil, 2)
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			var events []string
+			var streamErrs []error
+		readStream:
+			for {
+				select {
+				case entry, open := <-pipe:
+					if !open {
+						break readStream
+					}
+					switch {
+					case entry == nil:
+						t.Fatal("parser emitted a nil entry")
+					case entry.Err != nil:
+						events = append(events, "error")
+						streamErrs = append(streamErrs, entry.Err)
+						if entry.Done {
+							events = append(events, "done")
+						}
+					case entry.Done:
+						events = append(events, "done")
+					default:
+						events = append(events, fmt.Sprintf("%s=%s", entry.Key, entry.Value()))
+					}
+				case <-timer.C:
+					t.Fatalf("stream did not close, events=%v errors=%v", events, streamErrs)
+				}
+			}
+			t.Logf("input=%x events=%v errors=%v", payload, events, streamErrs)
+			// Footer failures may currently emit Done after the error.
+			if tc.allowFinalDone && len(events) > 0 && events[len(events)-1] == "done" {
+				events = events[:len(events)-1]
+			}
+			if !reflect.DeepEqual(events, tc.wantEvents) {
+				t.Errorf("events = %v, want %v", events, tc.wantEvents)
+			}
+			if tc.wantCorrupted && (len(streamErrs) != 1 || !errors.Is(streamErrs[0], common.ErrCorrupted)) {
+				t.Errorf("errors = %v, want one error matching ErrCorrupted", streamErrs)
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package redis
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/mgtv-tech/redis-GunYu/pkg/redis/client/common"
@@ -18,6 +19,39 @@ func newRouteTestCluster() *Cluster {
 func assignRouteTestKey(cluster *Cluster, key string, node *redisNode) {
 	cluster.slots[hash(key)] = node
 	cluster.nodes[node.address] = node
+}
+
+func TestClusterDoMultiKeyBoundaries(t *testing.T) {
+	t.Run("mget_unsupported", func(t *testing.T) {
+		cluster := newRedirectTestCluster()
+		t.Cleanup(cluster.Close)
+
+		got, err := cluster.Do("MGET", "x{a}", "x{a}", "missing{b}")
+		if got != nil || err == nil || !strings.Contains(err.Error(), "MGET not supported") {
+			t.Fatalf("Do(MGET) = (%v, %v), want nil reply and an unsupported MGET error", got, err)
+		}
+	})
+
+	cluster := newRedirectTestCluster()
+	t.Cleanup(cluster.Close)
+	nodeA := newRedirectTestNode("node-a")
+	nodeB := newRedirectTestNode("node-b")
+	assignRouteTestKey(cluster, "k{a}", nodeA)
+	assignRouteTestKey(cluster, "k{b}", nodeB)
+
+	t.Run("mset_same_node", func(t *testing.T) {
+		got, err := cluster.ChooseNodeWithCmd("MSET", "x{a}", "1", "z{a}", "2")
+		if got != nodeA || err != nil {
+			t.Fatalf("ChooseNodeWithCmd(MSET) = (%p, %v), want node A (%p) and nil error", got, err, nodeA)
+		}
+	})
+
+	t.Run("mset_cross_node", func(t *testing.T) {
+		got, err := cluster.ChooseNodeWithCmd("MSET", "x{a}", "1", "y{b}", "2")
+		if got != nil || err == nil || !strings.Contains(err.Error(), "should be hashed into the same node") {
+			t.Fatalf("ChooseNodeWithCmd(MSET) = (%p, %v), want nil node and a cross-node routing error", got, err)
+		}
+	})
 }
 
 func TestResolveCommandKeysPrefersStaticTable(t *testing.T) {

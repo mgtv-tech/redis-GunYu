@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,20 +85,31 @@ var builtinSamples = []sampleCase{
 }
 
 func main() {
+	os.Exit(run(os.Args[1:], os.Stderr))
+}
+
+func run(args []string, stderr io.Writer) int {
+	flags := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	flags.SetOutput(stderr)
 	var addrList string
 	var tags string
 	var samplesFileList string
 	var failOnUnsupported bool
-	flag.StringVar(&addrList, "addrs", "127.0.0.1:7000,127.0.0.1:7100", "comma-separated redis addresses")
-	flag.StringVar(&tags, "tags", "", "comma-separated sample tags to include, e.g. core,module,module-json")
-	flag.StringVar(&samplesFileList, "samples-file", "", "comma-separated JSON files with additional sample cases")
-	flag.BoolVar(&failOnUnsupported, "fail-on-unsupported", false, "return non-zero if any selected sample is unsupported by the target Redis")
-	flag.Parse()
+	flags.StringVar(&addrList, "addrs", "127.0.0.1:7000,127.0.0.1:7100", "comma-separated redis addresses")
+	flags.StringVar(&tags, "tags", "", "comma-separated sample tags to include, e.g. core,module,module-json")
+	flags.StringVar(&samplesFileList, "samples-file", "", "comma-separated JSON files with additional sample cases")
+	flags.BoolVar(&failOnUnsupported, "fail-on-unsupported", false, "return non-zero if any selected sample is unsupported by the target Redis")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	samples, err := loadSamples(samplesFileList, parseCSV(tags))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "load samples error: %v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "load samples error: %v\n", err)
+		return 2
 	}
 
 	addrs := strings.Split(addrList, ",")
@@ -112,7 +124,7 @@ func main() {
 			exitCode = code
 		}
 	}
-	os.Exit(exitCode)
+	return exitCode
 }
 
 func loadSamples(samplesFileList string, wantedTags []string) ([]sampleCase, error) {

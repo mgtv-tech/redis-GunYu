@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -291,6 +292,114 @@ func TestPipeWriteClose(t *testing.T) {
 		Must(n == 0)
 		MustNoError(w.Close())
 	}
+}
+
+type observedFullBuffer struct {
+	*memBuffer
+	full chan struct{}
+	once sync.Once
+}
+
+func (b *observedFullBuffer) writeSome(p []byte) (int, error) {
+	n, err := b.memBuffer.writeSome(p)
+	if len(p) > 0 && n == 0 && err == nil {
+		b.once.Do(func() { close(b.full) })
+	}
+	return n, err
+}
+
+func TestPipeBackpressureCloseHandoff(t *testing.T) {
+	check := func(t *testing.T, stage string, n int, err error, want int, wantErr error) {
+		t.Helper()
+		if n != want || !errors.Is(err, wantErr) {
+			t.Fatalf("%s: got (%d, %v), want (%d, %v)", stage, n, err, want, wantErr)
+		}
+		t.Logf("%s: (%d, %v)", stage, n, err)
+	}
+	t.Run("reader_close_interrupts_partial_write", func(t *testing.T) {
+		const timeout = 5 * time.Second
+		buffer := &observedFullBuffer{memBuffer: newMemBuffer(BuffSizeAlign), full: make(chan struct{})}
+		r, w := newPipe(buffer)
+		n, err := r.Buffered()
+		check(t, "initial Buffered", n, err, 0, nil)
+		n, err = w.Available()
+		check(t, "initial Available", n, err, BuffSizeAlign, nil)
+
+		done := make(chan struct{})
+		var written int
+		var writeErr error
+		go func() {
+			defer close(done)
+			written, writeErr = w.Write(bytes.Repeat([]byte{'a'}, BuffSizeAlign+3))
+		}()
+		t.Cleanup(func() {
+			r.Close()
+			w.Close()
+			select {
+			case <-done:
+			case <-time.After(timeout):
+				t.Error("writer did not exit after cleanup")
+			}
+		})
+
+		select {
+		case <-buffer.full:
+		case <-done:
+			t.Fatalf("writer exited before observing backpressure: (%d, %v)", written, writeErr)
+		case <-time.After(timeout):
+			t.Fatal("writer did not reach a full buffer")
+		}
+		n, err = r.Buffered()
+		check(t, "full Buffered", n, err, BuffSizeAlign, nil)
+		n, err = w.Available()
+		check(t, "full Available", n, err, 0, nil)
+
+		stopErr := errors.New("reader stopped")
+		if err := r.CloseWithError(stopErr); err != nil {
+			t.Fatalf("close reader: %v", err)
+		}
+		select {
+		case <-done:
+			check(t, "writer exited", written, writeErr, BuffSizeAlign, stopErr)
+		case <-time.After(timeout):
+			t.Fatal("writer did not exit after reader close")
+		}
+		n, err = r.Buffered()
+		check(t, "reader closed Buffered", n, err, 0, stopErr)
+		n, err = w.Available()
+		check(t, "reader closed Available", n, err, 0, stopErr)
+	})
+
+	t.Run("writer_close_drains_buffer", func(t *testing.T) {
+		r, w := NewSize(1)
+		defer r.Close()
+		defer w.Close()
+		n, err := w.Write([]byte("abc"))
+		check(t, "write", n, err, 3, nil)
+		n, err = w.Available()
+		check(t, "after write Available", n, err, BuffSizeAlign-3, nil)
+
+		doneErr := errors.New("writer finished")
+		if err := w.CloseWithError(doneErr); err != nil {
+			t.Fatalf("close writer: %v", err)
+		}
+		n, err = w.Available()
+		check(t, "writer closed Available", n, err, 0, doneErr)
+		n, err = r.Buffered()
+		check(t, "writer closed Buffered", n, err, 3, nil)
+		n, err = r.Read(nil)
+		check(t, "buffered zero-length read", n, err, 0, nil)
+		var data [3]byte
+		n, err = io.ReadFull(r, data[:])
+		check(t, "drain", n, err, len(data), nil)
+		if string(data[:]) != "abc" {
+			t.Fatalf("drained bytes: got %q, want %q", data, "abc")
+		}
+		n, err = r.Buffered()
+		check(t, "drained Buffered", n, err, 0, doneErr)
+		n, err = r.Read(nil)
+		check(t, "drained zero-length read", n, err, 0, doneErr)
+	})
 }
 
 func TestWriteEmpty(t *testing.T) {

@@ -98,6 +98,9 @@ Bash 测试 runner 支持 Linux 和 macOS 的 amd64、arm64 环境。缺少工�
 | 6.0  | 4.0  | 通过  |   |
 | 5.0  | 4.0  | 通过  |   |
 | 8.x  | 8.x  | 基础通过  | RDB v13、`SLOT_INFO` 和核心 smoke 已验证；发布长稳待完成 |
+| 8.0.0 / 8.6.2 | 7.4.1 | 显式拒绝通过 | standalone 单向 AOF 回放遇到过滤后仍需发送的 `HSETEX`，GunYu 在发送前退出。`sync`、`pipeline` 两种模式下，目标端持久化断点均停在该写入之前。 |
+
+分别指定两个源版本运行 `bash tests/integration/run_hsetex_compatibility.sh /path/to/redis-8/redis-server /path/to/redis-7.4.1/redis-server`，每次覆盖两种模式。每个 `redis-server` 同目录需有配套的 `redis-cli`。
 
 
 
@@ -169,6 +172,8 @@ Sentinel resolver 集成测试已加入 `make test-integration`，并由测试�
 
 
 ## 一致性测试
+
+双向和单向 workload CLI 在收到并核对 Redis 回复后才把单条命令计入成功数。Redis 拒绝写入时，CLI 以非零状态退出。递增命令或脚本发出后丢失回复，写入可能已经生效，CLI 停止本次运行，成功数不增加，也不重发。若能确认在建立连接时已失败，则可以重试。同槽事务 workload 会重试提交前的临时入队错误。提交 EXEC 后丢失回复时，工具报告结果未知并退出，此事务的命令不计入成功数。
 
 ###  离线测试
 

@@ -269,7 +269,7 @@ run_slot_filter_matrix() {
   local mode=$2
   local src_base dst_base http_port
   local src_ports dst_ports src_csv dst_csv prefix conf_file master allow_slot deny_slot filter_block
-  local allow_key deny_key
+  local allow_key deny_key dst_master
 
   if [[ "${mode}" == "sync" ]]; then
     src_base=${SYNC_CLUSTER_SRC_BASE}
@@ -291,36 +291,39 @@ run_slot_filter_matrix() {
   start_cluster "${REDIS_SERVER_BIN}" "${TMP_ROOT}" "${name}-slots-src" "${src_ports[@]}"
   start_cluster "${REDIS_SERVER_BIN}" "${TMP_ROOT}" "${name}-slots-dst" "${dst_ports[@]}"
   master=$(find_first_master_port "${src_ports[@]}")
-  allow_key="$(key_name "${prefix}" "allow{allow}")"
-  deny_key="$(key_name "${prefix}" "deny{deny}")"
+  allow_key="$(key_name "${prefix}" "allow{invoice}")"
+  deny_key="$(key_name "${prefix}" "deny{invoice-deny}")"
   allow_slot=$(cluster_key_slot "${master}" "${allow_key}")
   deny_slot=$(cluster_key_slot "${master}" "${deny_key}")
-  if [[ "${allow_slot}" == "${deny_slot}" ]]; then
-    deny_key="$(key_name "${prefix}" "deny{deny-alt}")"
-    deny_slot=$(cluster_key_slot "${master}" "${deny_key}")
-  fi
+  [[ ${allow_slot} -eq 15826 && ${deny_slot} -gt 4 && ${deny_slot} -lt ${allow_slot} ]]
 
   filter_block=$(cat <<EOF
   filter:
     slotFilter:
       keySlotWhitelist:
-        - [${allow_slot}, ${allow_slot}]
-        - [${deny_slot}, ${deny_slot}]
+        - [0, ${allow_slot}]
+        - [1, 2]
+        - [3, 4]
       keySlotBlacklist:
-        - [${deny_slot}, ${deny_slot}]
+        - [0, ${deny_slot}]
+        - [1, 2]
+        - [3, 4]
 EOF
 )
   conf_file="${TMP_ROOT}/${name}-slots.yaml"
   write_matrix_conf "${conf_file}" "${http_port}" "${src_csv}" cluster "${dst_csv}" cluster "${TMP_ROOT}/${name}-slots-store" "${mode}" true replace "" "${filter_block}"
+  redis_cmd cluster "${master}" set "${allow_key}" 10
+  redis_cmd cluster "${master}" set "${deny_key}" 20
   SYNCER_PID=$(start_syncer_process "${TMP_ROOT}" "${conf_file}" "${TMP_ROOT}/${name}-slots.log")
   wait_for_syncer "${http_port}"
-  sleep 2
+  dst_master=$(find_first_master_port "${dst_ports[@]}")
+  wait_for_value cluster "${dst_master}" 0 "${allow_key}" 10 "RDB whitelisted counter"
+  wait_for_absent_db cluster "${dst_master}" 0 "${deny_key}" "RDB blacklisted counter"
 
-  redis_cmd cluster "${master}" set "${allow_key}" "allow-value"
-  redis_cmd cluster "${master}" set "${deny_key}" "deny-value"
-
-  wait_for_value cluster "$(find_first_master_port "${dst_ports[@]}")" 0 "${allow_key}" "allow-value" "slot-whitelisted key"
-  wait_for_absent_db cluster "$(find_first_master_port "${dst_ports[@]}")" 0 "${deny_key}" "slot-blacklisted key"
+  redis_cmd cluster "${master}" incrby "${deny_key}" 3
+  redis_cmd cluster "${master}" incrby "${allow_key}" 2
+  wait_for_value cluster "${dst_master}" 0 "${allow_key}" 12 "AOF whitelisted increment"
+  wait_for_absent_db cluster "${dst_master}" 0 "${deny_key}" "AOF blacklisted counter"
   assert_no_bisync_metadata_cluster "${dst_ports[@]}"
 
   stop_pid "${SYNCER_PID}"

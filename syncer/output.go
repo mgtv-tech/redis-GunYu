@@ -44,12 +44,14 @@ type RedisOutput struct {
 	rdbFilterCounterRt atomic.Int64
 	rdbSendCounterRt   atomic.Int64
 
-	cpGuard         sync.RWMutex
-	checkpointInMem checkpoint.CheckpointInfo
-	bisyncSeq       atomic.Int64
-	bisyncOffset    atomic.Int64
-	bisyncMissGuard sync.RWMutex
-	bisyncMissRunID string
+	cpGuard          sync.RWMutex
+	checkpointInMem  checkpoint.CheckpointInfo
+	rdbMarkerSeq     atomic.Int64 // RDB markers never advance the committed AOF sequence.
+	bisyncSeq        atomic.Int64
+	bisyncOffset     atomic.Int64
+	bisyncGeneration atomic.Int64
+	bisyncLater      map[int64]*checkpoint.BisyncCommitRecord // immutable during AOF replay
+	bisyncLastBySlot map[uint16]int64
 
 	outFilter *filter.RedisKeyFilter
 
@@ -238,24 +240,28 @@ type cmdExecution struct {
 }
 
 func (ro *RedisOutput) SetRunId(ctx context.Context, id string) error {
-	if ro.cfg.RunId == id {
+	oldID := ro.cfg.RunId
+	if oldID == id {
 		return nil
 	}
 
-	return util.RetryLinearJitter(ctx, func() error {
+	err := util.RetryLinearJitter(ctx, func() error {
 		cli, err := ro.NewRedisConn(ctx)
 		if err != nil {
 			return err
 		}
 		defer cli.Close()
-		err = checkpoint.UpdateCheckpoint(cli, ro.cfg.CheckpointName, []string{id, ro.cfg.RunId})
+		err = checkpoint.UpdateCheckpoint(cli, ro.cfg.CheckpointName, []string{id, oldID})
 		if err != nil {
-			ro.logger.Errorf("update checkpoint error : cp(%s), runId(%s,%s), err(%v)", ro.cfg.CheckpointName, id, ro.cfg.RunId, err)
+			ro.logger.Errorf("update checkpoint error : cp(%s), runId(%s,%s), err(%v)", ro.cfg.CheckpointName, id, oldID, err)
 		}
-		ro.logger.Infof("UpdateCheckpoint : cp(%s), runId(%s,%s)", ro.cfg.CheckpointName, id, ro.cfg.RunId)
-		ro.cfg.RunId = id
 		return err
 	}, 3, time.Second*4, 0.3)
+	if err == nil {
+		ro.cfg.RunId = id
+		ro.logger.Infof("UpdateCheckpoint : cp(%s), runId(%s,%s)", ro.cfg.CheckpointName, id, oldID)
+	}
+	return err
 }
 
 func (ro *RedisOutput) Send(ctx context.Context, reader ChannelReader) error {
@@ -295,7 +301,7 @@ func (ro *RedisOutput) SendRdb(ctx context.Context, reader ChannelReader) error 
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			err = errors.Join(err, ErrRestart) // @TODO handle it
-			ro.logger.Infof("send rdb done : runId(%s), offset(%d), size(%d)", reader.RunId(), reader.Left(), reader.Size())
+			ro.logger.Infof("send rdb canceled : runId(%s), offset(%d), size(%d)", reader.RunId(), reader.Left(), reader.Size())
 		} else {
 			ro.logger.Errorf("send rdb done : runId(%s), offset(%d), size(%d), error(%v)", reader.RunId(), reader.Left(), reader.Size(), err)
 		}
@@ -308,6 +314,10 @@ func (ro *RedisOutput) SendRdb(ctx context.Context, reader ChannelReader) error 
 func (ro *RedisOutput) SendAof(ctx context.Context, reader ChannelReader) error {
 	ro.stats(ctx)
 	err := ro.sendAof(ctx, reader.RunId(), reader.IoReader(), reader.Left(), reader.Size())
+	if err == nil {
+		// The sender can observe cancellation before the replay closer records it.
+		err = ctx.Err()
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			err = errors.Join(err, ErrRestart)
@@ -395,7 +405,7 @@ func (ro *RedisOutput) rdbReplay(ctx context.Context, pipe <-chan *rdb.BinEntry)
 				return nil
 			}
 		case <-ctx.Done():
-			return nil
+			return ctx.Err()
 		}
 
 		filterOut := false
@@ -439,7 +449,7 @@ func (ro *RedisOutput) sendRdb(pctx context.Context, reader ChannelReader) error
 
 	nsize := reader.Size()
 	var readBytes atomic.Int64
-	var fullDone atomic.Bool
+	fullDone := false
 	startTime := time.Now()
 
 	statFn := func() {
@@ -456,7 +466,7 @@ func (ro *RedisOutput) sendRdb(pctx context.Context, reader ChannelReader) error
 		}
 	}
 	defer func() {
-		if fullDone.Load() {
+		if fullDone {
 			rByte := readBytes.Load()
 			ro.logger.Infof("sync rdb process : cost(%v), total(%d), read(%d), progress(%3d%%), keys(%d), filtered(%d)",
 				time.Since(startTime), nsize, rByte, 100, ro.rdbSendCounterRt.Load(), ro.rdbFilterCounterRt.Load())
@@ -467,7 +477,7 @@ func (ro *RedisOutput) sendRdb(pctx context.Context, reader ChannelReader) error
 		}
 	}()
 
-	rdbPipe := rdb.ParseRdb(reader.IoReader(), &readBytes, config.RdbPipeSize, ro.rdbParseOptions()...)
+	rdbPipe := rdb.ParseRdbContext(ctx, reader.IoReader(), &readBytes, config.RdbPipeSize, ro.rdbParseOptions()...)
 	useBisyncGlobalLane := ro.bisyncEnabled() && ro.cfg.Redis.IsCluster()
 	errChanSize := ro.cfg.ReplayRdbParallel + 1
 	if useBisyncGlobalLane {
@@ -497,13 +507,15 @@ func (ro *RedisOutput) sendRdb(pctx context.Context, reader ChannelReader) error
 			select {
 			case e, ok = <-rdbPipe:
 				if !ok {
-					return nil
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return io.ErrUnexpectedEOF
 				}
 				if e.Err != nil { // @TODO corrupted data
 					return e.Err
 				}
 				if e.Done {
-					fullDone.Store(true)
 					return nil
 				}
 
@@ -518,7 +530,9 @@ func (ro *RedisOutput) sendRdb(pctx context.Context, reader ChannelReader) error
 
 				if len(e.Key) > 0 {
 					idx = util.FnvHash(e.Key) % pipeLen
-				} else {
+				} else if e.FirstBin() {
+					// An empty Redis key can also span bins. Its continuations
+					// need the first bin's worker and existing-key decision.
 					idx = (idx + 1) % pipeLen
 				}
 				select {
@@ -581,23 +595,45 @@ func (ro *RedisOutput) sendRdb(pctx context.Context, reader ChannelReader) error
 		ro.logger.Errorf("send rdb ERROR : runId(%s), offset(%d), size(%d), error(%v)", reader.RunId(), reader.Left(), reader.Size(), errs[0])
 		return err
 	}
-	ro.logger.Debugf("send rdb OK : runId(%s), offset(%d), size(%d)", reader.RunId(), reader.Left(), reader.Size())
-	if ro.bisyncEnabled() {
-		ro.bisyncOffset.Store(reader.Left())
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	return ro.setCheckpoint(ctx, reader.RunId(), reader.Left(), config.Version)
+	if err := ro.setRdbCheckpoint(ctx, reader.RunId(), reader.Left(), config.Version); err != nil {
+		return err
+	}
+	fullDone = true
+	return nil
 }
 
-func (ro *RedisOutput) setCheckpoint(ctx context.Context, runId string, offset int64, version string) error {
+func (ro *RedisOutput) setRdbCheckpoint(ctx context.Context, runID string, offset int64, version string) error {
 	checkpointKv := &checkpoint.CheckpointInfo{
-		Key:     ro.cfg.CheckpointName,
-		RunId:   runId,
-		Offset:  offset,
-		Version: version,
+		Key: ro.cfg.CheckpointName, RunId: runID, Offset: offset, Version: version,
 	}
+	if ro.bisyncEnabled() {
+		generation := ro.bisyncGeneration.Load() + 1
+		if generation <= 0 {
+			return fmt.Errorf("bisync RDB generation exhausted")
+		}
+		checkpointKv.BisyncGeneration = generation
+		checkpointKv.BisyncRootRunID = runID
+	}
+	if err := ro.setCheckpoint(ctx, checkpointKv); err != nil {
+		return err
+	}
+	if ro.bisyncEnabled() {
+		ro.setBisyncLater(nil)
+		ro.bisyncGeneration.Store(checkpointKv.BisyncGeneration)
+		ro.bisyncSeq.Store(0)
+		ro.bisyncOffset.Store(offset)
+	}
+	return nil
+}
 
-	if !ro.cfg.EnableResumeFromBreakPoint {
+func (ro *RedisOutput) setCheckpoint(ctx context.Context, checkpointKv *checkpoint.CheckpointInfo) error {
+
+	// Bisync always persists its slot metadata. Its RDB boundary must
+	// survive a crash even before the first journal or latest is written.
+	if !ro.cfg.EnableResumeFromBreakPoint && !ro.bisyncEnabled() {
 		ro.cpGuard.Lock()
 		ro.checkpointInMem = *checkpointKv
 		ro.cpGuard.Unlock()
@@ -683,7 +719,7 @@ func (ro *RedisOutput) sendAof(ctx context.Context, runId string, reader *bufio.
 	// } else {
 	// 	err = ro.sendCmds(replayQuit, conn, runId, sendBuf)
 	// }
-	err = ro.sendCmdsBatch(replayQuit, conn, runId, sendBuf, ro.cfg.CanTransaction, ro.cfg.ReplayPipeline)
+	err = ro.sendCmdsBatch(replayQuit, conn, runId, offset, sendBuf, ro.cfg.CanTransaction, ro.cfg.ReplayPipeline)
 
 	replayQuit.Close(err)
 	return replayQuit.Error()
@@ -767,6 +803,10 @@ func (ro *RedisOutput) parseAofCommand(replayQuit usync.WaitCloser, reader *bufi
 		if bypass || reject {
 			ro.filterCounterAdd(1)
 			continue
+		}
+		if sCmd == "hsetex" && ro.cfg.Redis.Version == "7.4.1" {
+			return fmt.Errorf("%w: target Redis %s does not support HSETEX at source offset %d",
+				ErrQuit, ro.cfg.Redis.Version, startOffset+incrOffset)
 		}
 
 		if selectDB >= 0 {
@@ -886,9 +926,16 @@ func (ro *RedisOutput) checkpoint(ctx context.Context, runIds []string) (cpi *ch
 	return
 }
 
-func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Redis, runId string,
+func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Redis, runId string, startOffset int64,
 	sendBuf chan cmdExecution, transactionMode bool, isPipeline bool) error {
 
+	guarded := transactionMode && ro.cfg.EnableResumeFromBreakPoint
+	// Keep at most one unresolved ordinary batch per input.
+	if guarded {
+		isPipeline = false
+	}
+	confirmedOffset := startOffset
+	currentDB := 0
 	var queuedByteSize uint64
 	var txnStatus txnStatus // transaction status
 	var needFlush bool
@@ -974,6 +1021,34 @@ func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Re
 			return nil
 		}
 
+		if guarded {
+			db, err := confirmedOrdinaryBatch(conn, checkpointKv, cmdQueue, currentDB, confirmedOffset, lastOffset)
+			if err != nil {
+				failCounter.Add(float64(len(cmdQueue)), ro.cfg.InputName)
+				batchSendCounter.Add(1, ro.cfg.InputName, transactionLabel, "error")
+				return handleDirectError(err)
+			}
+			currentDB, confirmedOffset = db, lastOffset
+			sendOffsetGauge.Set(float64(lastOffset), ro.cfg.InputName)
+			ackOffsetGauge.Set(float64(lastOffset), ro.cfg.InputName)
+			sendSizeCounter.Add(float64(queuedByteSize), ro.cfg.InputName)
+			ro.sendCounterAdd(uint(len(cmdQueue)))
+			succCounter.Add(float64(len(cmdQueue)), ro.cfg.InputName)
+			batchSendCounter.Add(1, ro.cfg.InputName, transactionLabel, "ok")
+			for _, cmd := range cmdQueue {
+				if cmd.syncDelayNs > 0 {
+					syncDelayGauge.Set(float64(time.Now().UnixNano()-cmd.syncDelayNs), ro.cfg.InputName)
+					break
+				}
+			}
+			if len(cmdQueue) > int(ro.cfg.BatchCmdCount)*2 {
+				cmdQueue = nil
+			} else {
+				cmdQueue = cmdQueue[:0]
+			}
+			queuedByteSize = 0
+			return nil
+		}
 		batcher := conn.NewBatcher(isPipeline)
 		cmdCounter := uint(0)
 
@@ -1072,7 +1147,7 @@ func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Re
 			if err == nil {
 				return err
 			}
-			if replayWait.IsClosed() {
+			if guarded || replayWait.IsClosed() {
 				return err
 			}
 			maxRetries++
@@ -1101,7 +1176,7 @@ func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Re
 	}
 
 	inTransaction := false // in transaction batch, [multi, cmds, exec], don't send to redis separatelly
-	lastOffset := int64(-1)
+	lastOffset := startOffset
 	for {
 		transactionBatch := transactionMode
 		shouldUpdateCP := ro.cfg.EnableResumeFromBreakPoint && transactionMode
@@ -1115,6 +1190,7 @@ func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Re
 				length += len(item.Args[i].([]byte))
 			}
 
+			previousOffset := lastOffset
 			lastOffset = item.Offset
 			if item.Cmd == "ping" { // skip ping command, keepaliveTicker handle it[multi/exec, ping issue for cluster]
 				continue
@@ -1123,8 +1199,13 @@ func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Re
 			txnStatus, needFlush = transactionStatus(item.Cmd, txnStatus)
 			if transactionMode {
 				if needFlush {
-					// flush previous data
-					err := sendFunc(transactionBatch, shouldUpdateCP, lastOffset)
+					// MULTI and SELECT begin a new boundary. Only EXEC closes
+					// the source transaction and belongs to the batch being flushed.
+					flushOffset := lastOffset
+					if guarded && txnStatus != txnStatusCommit {
+						flushOffset = previousOffset
+					}
+					err := sendFunc(transactionBatch, shouldUpdateCP, flushOffset)
 					if err != nil {
 						return err
 					}
@@ -1136,6 +1217,9 @@ func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Re
 				if txnStatus != txnStatusBegin && txnStatus != txnStatusCommit {
 					cmdQueue = append(cmdQueue, item)
 					queuedByteSize += uint64(length)
+					if guarded && txnStatus == txnStatusBarrier {
+						needFlush = true
+					}
 				} else if txnStatus == txnStatusBegin {
 					inTransaction = true
 				}
@@ -1183,6 +1267,9 @@ func (ro *RedisOutput) sendCmdsBatch(replayWait usync.WaitCloser, conn client.Re
 			}
 		}
 
+		if guarded && conn.RedisType() == config.RedisTypeCluster && !inTransaction && len(cmdQueue) > 0 {
+			needFlush = true
+		}
 		if !needFlush && !inTransaction &&
 			(uint(len(cmdQueue)) >= ro.cfg.BatchCmdCount ||
 				queuedByteSize >= ro.cfg.BatchBufferSize) {

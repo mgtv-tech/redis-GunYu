@@ -1256,6 +1256,46 @@ func TestMemoryChannelReaderCancelAfterRotationReleasesCurrentSegment(t *testing
 	requireAllSegmentReadersReleased(t, ch)
 }
 
+func TestMemoryChannelReaderCloseDuringSegmentOwnershipHandoffReleasesBothSegments(t *testing.T) {
+	ch := NewMemoryChannel(MemoryConf{
+		InputId: "close-during-segment-handoff",
+		MaxSize: 1 << 20,
+		LogSize: 4,
+	}).(*MemoryChannel)
+	require.NoError(t, ch.SetRunId("run-close-during-segment-handoff"))
+
+	writeClosedAof(t, ch, 100, []byte("abcdefgh"))
+	require.Len(t, ch.aofSegs, 2)
+
+	type handoffState struct {
+		currentLeft int64
+		nextLeft    int64
+	}
+	handoffReached := make(chan handoffState, 1)
+	continueHandoff := make(chan struct{})
+	ch.beforeAofSegmentRelease = func(current, next *memorySegment) {
+		handoffReached <- handoffState{currentLeft: current.left, nextLeft: next.left}
+		<-continueHandoff
+	}
+
+	reader, err := ch.NewReader(Offset{RunId: "run-close-during-segment-handoff", Offset: 100})
+	require.NoError(t, err)
+	wait := usync.NewWaitCloser(nil)
+	reader.Start(wait)
+
+	state := <-handoffReached
+	require.Equal(t, int64(100), state.currentLeft)
+	require.Equal(t, int64(104), state.nextLeft)
+	require.Equal(t, int32(1), ch.aofSegs[0].readers.Load())
+	require.Equal(t, int32(1), ch.aofSegs[1].readers.Load())
+
+	reader.Close()
+	close(continueHandoff)
+	wait.WgWait()
+	require.ErrorIs(t, wait.Error(), io.ErrClosedPipe)
+	requireAllSegmentReadersReleased(t, ch)
+}
+
 func TestMemoryChannelAofGcGapMakesOffsetInvalid(t *testing.T) {
 	ch := newMemoryChannelWithAofGcGap(t)
 

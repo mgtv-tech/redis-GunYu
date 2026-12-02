@@ -38,22 +38,29 @@ var (
 )
 
 type syncerInfo struct {
-	sync syncer.Syncer
+	sync syncer.FullSyncer
 	wait usync.WaitCloser
 }
 
+func (s syncerInfo) ownsInput() bool {
+	// The election assigns the role even when initialPaused delays the replica stream.
+	return s.sync != nil && s.wait != nil && !s.wait.IsClosed() && s.sync.Role() == syncer.SyncerRoleLeader
+}
+
 type SyncerCmd struct {
-	syncers       map[string]syncerInfo
-	pausedInputs  map[string]bool
-	mutex         sync.RWMutex
-	logger        log.Logger
-	grpcSvr       *grpc.Server
-	httpSvr       *http.Server
-	waitCloser    usync.WaitCloser // object scope
-	runWait       usync.WaitCloser // run function scope
-	clusterCli    cluster.Cluster
-	registerKey   string
-	multiListener cmux.CMux
+	syncers            map[string]syncerInfo
+	pausedInputs       map[string]bool
+	inputControl       sync.Mutex      // serializes pause, resume and fullsync HTTP requests
+	resumeAfterCleanup map[string]bool // previously running inputs held by a partial fullsync
+	mutex              sync.RWMutex
+	logger             log.Logger
+	grpcSvr            *grpc.Server
+	httpSvr            *http.Server
+	waitCloser         usync.WaitCloser // object scope
+	runWait            usync.WaitCloser // run function scope
+	clusterCli         cluster.Cluster
+	registerKey        string
+	multiListener      cmux.CMux
 }
 
 func NewSyncerCmd() *SyncerCmd {
@@ -428,7 +435,7 @@ func (sc *SyncerCmd) getSyncer(key string) syncerInfo {
 	return d
 }
 
-func (sc *SyncerCmd) setInputPaused(key string, paused bool) syncer.Syncer {
+func (sc *SyncerCmd) setInputPaused(key string, paused bool) syncer.FullSyncer {
 	sc.mutex.Lock()
 	defer sc.mutex.Unlock()
 	if sc.pausedInputs == nil {
@@ -451,7 +458,7 @@ func (sc *SyncerCmd) newSyncer(cfg syncer.SyncerConfig, wait usync.WaitCloser) s
 		sc.pausedInputs[key] = paused
 	}
 	cfg.InitialPaused = paused
-	sy := syncer.NewSyncer(cfg)
+	sy := syncer.NewFullSyncer(cfg)
 	sc.syncers[key] = syncerInfo{sync: sy, wait: wait}
 	return sy
 }
@@ -834,13 +841,14 @@ func (sc *SyncerCmd) gcStaleCheckpoint(ctx context.Context) {
 			total, deleted, err := checkpoint.DelStaleCheckpoint(cli, cpn, runId, config.GetSyncerConfig().Channel.StaleCheckpointDuration, exist)
 			if err != nil {
 				sc.logger.Errorf("DelStaleCheckpoint : cp(%s), runId(%s), error(%v)", cpn, runId, err)
+				continue
 			}
 			if !exist && total == deleted {
-				err = checkpoint.DelCheckpointHash(cli, runId)
-				if err == nil {
-					sc.logger.Infof("delete runId from checkpoint hash : runId(%s), err(%v)", runId)
-				} else {
-					sc.logger.Errorf("delete runId from checkpoint hash error : runId(%s), err(%v)", runId, err)
+				removed, err := checkpoint.DelEmptyCheckpointHash(cli, runId, cpn)
+				if err != nil {
+					sc.logger.Errorf("delete checkpoint mapping: runId(%s), cp(%s), error(%v)", runId, cpn, err)
+				} else if removed {
+					sc.logger.Infof("deleted checkpoint mapping: runId(%s), cp(%s)", runId, cpn)
 				}
 			}
 		}

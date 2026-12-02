@@ -35,9 +35,9 @@ on:
         default: "1000,5000,10000"
         type: string
       sync_delay_max_ms:
-        description: Hard maximum sync-delay threshold in milliseconds
+        description: Maximum sync delay in ms, or auto for qualification limits
         required: true
-        default: "1000"
+        default: "auto"
         type: string
 
 concurrency:

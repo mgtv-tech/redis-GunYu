@@ -157,16 +157,46 @@ wait_for_syncer_state() {
 wait_for_value() {
   local key=$1
   local expected=$2
+  local db=${3:-0}
   local actual
   for _ in $(seq 1 100); do
-    actual=$(redis_call standalone "${DST_PORT}" get "${key}")
+    actual=$(redis_call_db standalone "${DST_PORT}" "${db}" get "${key}")
     if [[ "${actual}" == "${expected}" ]]; then
       return 0
     fi
     sleep 0.2
   done
-  echo "target key ${key} did not become ${expected}" >&2
+  echo "target DB ${db} key ${key} did not become ${expected}" >&2
   return 1
+}
+
+# Deliberately use identical key names in both DBs. Distinct deltas and tokens
+# expose a lost SELECT, a duplicated command, or a replay ordering error.
+write_pause_probe() {
+  local db=$1 delta=$2 token=$3
+  redis_cmd_db standalone "${SRC_PORT}" "${db}" incrby "${TEST_PREFIX}:counter" "${delta}"
+  redis_cmd_db standalone "${SRC_PORT}" "${db}" rpush "${TEST_PREFIX}:events" "${token}"
+}
+
+assert_pause_probe() {
+  local port=$1 db=$2 total=$3
+  shift 3
+  local expected_events
+  expected_events=$(printf '%s\n' "$@")
+  expect_eq "$(redis_call_db standalone "${port}" "${db}" get "${TEST_PREFIX}:counter")" \
+    "${total}" "port ${port} DB ${db} counter"
+  expect_eq "$(redis_call_db standalone "${port}" "${db}" lrange "${TEST_PREFIX}:events" 0 -1)" \
+    "${expected_events}" "port ${port} DB ${db} ordered events"
+}
+
+source_sync_stat() {
+  local field=$1 value
+  value=$(redis-cli -p "${SRC_PORT}" --raw info stats | awk -F: -v field="${field}" '$1==field {gsub("\r","",$2); print $2}')
+  if [[ ! "${value}" =~ ^[0-9]+$ ]]; then
+    echo "invalid INFO stats field ${field}: ${value}" >&2
+    return 1
+  fi
+  echo "${value}"
 }
 
 syncer_start_count() {
@@ -219,10 +249,26 @@ curl -sf -XPOST "http://127.0.0.1:${HTTP_PORT}/syncer/resume?inputs=all" >/dev/n
 wait_for_syncer_state run
 wait_for_value "${BEFORE_KEY}" before
 
+write_pause_probe 0 1 zero-live
+write_pause_probe 1 7 one-live
+# Leave DB 1 selected at the checkpoint. Offline writes start in DB 1 too,
+# so the replication stream need not repeat SELECT on the first resumed write.
+redis_cmd_db standalone "${SRC_PORT}" 1 set "${TEST_PREFIX}:live-tail" ready
+wait_for_value "${TEST_PREFIX}:live-tail" ready 1
+assert_pause_probe "${DST_PORT}" 0 1 zero-live
+assert_pause_probe "${DST_PORT}" 1 7 one-live
+INITIAL_FULL_SYNCS=$(source_sync_stat sync_full)
+if (( INITIAL_FULL_SYNCS == 0 )); then
+  echo "missing initial full sync count: ${INITIAL_FULL_SYNCS}" >&2
+  exit 1
+fi
+
 curl -sf -XPOST "http://127.0.0.1:${HTTP_PORT}/syncer/pause?inputs=all" >/dev/null
 curl -sf -XPOST "http://127.0.0.1:${HTTP_PORT}/syncer/pause?inputs=all" >/dev/null
 wait_for_syncer_state pause
 DURING_KEY="${TEST_PREFIX}:during-pause"
+write_pause_probe 1 70 one-paused
+write_pause_probe 0 10 zero-paused
 redis_cmd standalone "${SRC_PORT}" set "${DURING_KEY}" during
 sleep 1
 expect_absent "$(redis_call standalone "${DST_PORT}" exists "${DURING_KEY}")" "data written during runtime pause"
@@ -233,18 +279,40 @@ wait_for_new_syncer "${START_COUNT}"
 wait_for_syncer_state pause
 expect_eq "$(redis-cli -p "${SRC_PORT}" info replication | awk -F: '$1=="connected_slaves" {gsub("\r","",$2); print $2; exit}')" "0" "source replication clients after paused restart"
 expect_absent "$(redis_call standalone "${DST_PORT}" exists "${DURING_KEY}")" "data written before paused restart"
+write_pause_probe 0 100 zero-restarted-paused
+write_pause_probe 1 700 one-restarted-paused
+redis_cmd standalone "${SRC_PORT}" set "${TEST_PREFIX}:offline-tail" ready
+assert_pause_probe "${DST_PORT}" 0 1 zero-live
+assert_pause_probe "${DST_PORT}" 1 7 one-live
 
+PARTIAL_BEFORE_RESUME=$(source_sync_stat sync_partial_ok)
 curl -sf -XPOST "http://127.0.0.1:${HTTP_PORT}/syncer/resume?inputs=all" >/dev/null
 wait_for_syncer_state run
 wait_for_value "${DURING_KEY}" during
+wait_for_value "${TEST_PREFIX}:offline-tail" ready
+assert_pause_probe "${DST_PORT}" 0 111 zero-live zero-paused zero-restarted-paused
+assert_pause_probe "${DST_PORT}" 1 777 one-live one-paused one-restarted-paused
+PARTIAL_AFTER_RESUME=$(source_sync_stat sync_partial_ok)
+if (( PARTIAL_AFTER_RESUME <= PARTIAL_BEFORE_RESUME )); then
+  echo "expected a partial resync on resume: sync_partial_ok before=${PARTIAL_BEFORE_RESUME} after=${PARTIAL_AFTER_RESUME}" >&2
+  exit 1
+fi
 
 START_COUNT=$(syncer_start_count)
 curl -sf -XPOST "http://127.0.0.1:${HTTP_PORT}/syncer/restart" >/dev/null
 wait_for_new_syncer "${START_COUNT}"
 wait_for_syncer_state run
 AFTER_RESTART_KEY="${TEST_PREFIX}:after-restart"
+write_pause_probe 1 7000 one-after
+write_pause_probe 0 1000 zero-after
 redis_cmd standalone "${SRC_PORT}" set "${AFTER_RESTART_KEY}" restarted
 wait_for_value "${AFTER_RESTART_KEY}" restarted
+for port in "${SRC_PORT}" "${DST_PORT}"; do
+  assert_pause_probe "${port}" 0 1111 zero-live zero-paused zero-restarted-paused zero-after
+  assert_pause_probe "${port}" 1 7777 one-live one-paused one-restarted-paused one-after
+done
+expect_eq "$(source_sync_stat sync_full)" "${INITIAL_FULL_SYNCS}" "source full sync count after both restarts"
+echo "initialPaused multi-DB replay passed: DB0=1111 DB1=7777, four ordered events per DB, sync_full=${INITIAL_FULL_SYNCS}, sync_partial_ok=${PARTIAL_BEFORE_RESUME}->${PARTIAL_AFTER_RESUME}"
 
 stop_pid "${SYNCER_PID}"
 SYNCER_PID=""

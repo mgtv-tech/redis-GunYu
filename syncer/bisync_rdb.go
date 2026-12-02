@@ -369,7 +369,7 @@ func (ro *RedisOutput) buildBisyncRdbGlobalUnit(fullSyncOffset int64, e *rdb.Bin
 		return nil, true, nil
 	}
 
-	seq := ro.bisyncSeq.Add(1)
+	seq := ro.rdbMarkerSeq.Add(1)
 	return &bisyncReplayUnit{
 		Seq:         seq,
 		StartOffset: fullSyncOffset,
@@ -501,6 +501,9 @@ func (ro *RedisOutput) buildBisyncRdbReplayUnit(conn client.Redis, fullSyncOffse
 	if e == nil || e.ObjectParser == nil {
 		return nil, true, nil
 	}
+	if err := e.CheckReplayVersion(ro.cfg.Redis.Version); err != nil {
+		return nil, false, err
+	}
 
 	targetKey := ro.bisyncRdbTargetKey(e.Key)
 	globalStandaloneEntry := !ro.cfg.Redis.IsCluster() && (e.ObjectParser.Type() == rdb.RdbObjectFunction || e.ObjectParser.Type() == rdb.RdbObjectAux)
@@ -566,7 +569,7 @@ func (ro *RedisOutput) buildBisyncRdbReplayUnit(conn client.Redis, fullSyncOffse
 		return nil, true, nil
 	}
 
-	seq := ro.bisyncSeq.Add(1)
+	seq := ro.rdbMarkerSeq.Add(1)
 	slot := uint16(0)
 	if ro.cfg.Redis.IsCluster() {
 		// Cluster replay still needs a routing slot even though the unit may have
@@ -708,7 +711,7 @@ func (ro *RedisOutput) rdbReplayBisyncGlobal(ctx context.Context, runID string, 
 				return err
 			}
 		case <-ctx.Done():
-			return nil
+			return ctx.Err()
 		}
 	}
 }
@@ -776,7 +779,7 @@ func (ro *RedisOutput) rdbReplayBisync(ctx context.Context, runID string, fullSy
 				return err
 			}
 		case <-ctx.Done():
-			return nil
+			return ctx.Err()
 		}
 	}
 }

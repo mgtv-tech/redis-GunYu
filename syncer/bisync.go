@@ -132,6 +132,7 @@ type bisyncPipelineDispatch struct {
 	record  *checkpoint.BisyncCommitRecord
 	batcher rediscommon.CmdBatcher
 	queued  int
+	guard   replayGuard
 }
 
 var bisyncPendingCompactOptions = collections.CompactMapOptions{
@@ -400,38 +401,26 @@ func isBisyncNamespaceKey(key string) bool {
 	return strings.HasPrefix(key, checkpoint.BisyncKeyPrefix+":") || strings.HasPrefix(key, config.CheckpointKey)
 }
 
-func touchesBisyncNamespace(cmd bisyncAofCommand) bool {
-	if len(cmd.Args) == 0 {
-		return false
-	}
-	switch strings.ToLower(cmd.Cmd) {
-	case "del", "unlink":
-		for _, arg := range cmd.Args {
-			if isBisyncNamespaceKey(string(arg)) {
-				return true
-			}
-		}
-		return false
-	default:
-		return isBisyncNamespaceKey(string(cmd.Args[0]))
-	}
-}
-
 func isBisyncControlCommand(cmd bisyncAofCommand) bool {
-	// bisync 控制面 key 全都落在自有 namespace：
-	// 1. redis-gunyu-bisync:* 下面放 marker/latest/commit/index/rdb record；
-	// 2. redis-gunyu-checkpoint* 下面放 frontier/root checkpoint/hash。
-	// 因此这里按 key namespace 判定即可，没必要再按命令形态/载荷逐类解析。
-	return touchesBisyncNamespace(cmd)
-}
-
-func isBisyncMirroredTransaction(cmds []bisyncAofCommand) bool {
-	// GunYu 自己独占 bisync namespace，因此 mirrored transaction 的最小判定
-	// 只需要确认事务首命令写入 marker。
-	if len(cmds) == 0 {
+	keys, ok := filter.CommandKeys(cmd.Cmd, cmd.Args)
+	if !ok || len(keys) == 0 {
 		return false
 	}
-	return isBisyncMarkerCommand(cmds[0])
+	for _, key := range keys {
+		if !isBisyncNamespaceKey(key) {
+			return false
+		}
+	}
+	return true
+}
+
+func isBisyncControlTransaction(cmds []bisyncAofCommand) bool {
+	for _, cmd := range cmds {
+		if !isBisyncControlCommand(cmd) {
+			return false
+		}
+	}
+	return len(cmds) > 0
 }
 
 func bisyncTxnDebugSummary(cmds []bisyncAofCommand) string {
@@ -453,13 +442,16 @@ func (ro *RedisOutput) parseAofReplayUnits(replayQuit usync.WaitCloser, reader *
 	defer closeResolver()
 
 	var (
-		currentDB   = -1
-		bypass      = false
-		prevOffset  = startOffset
-		nextUnitSeq = ro.bisyncSeq.Load() + 1
-		inTxn       = false
-		txnStart    int64
-		txnCommands []bisyncAofCommand
+		currentDB     = -1
+		bypass        = false
+		prevOffset    = startOffset
+		nextUnitSeq   = ro.bisyncSeq.Load() + 1
+		inTxn         = false
+		firstInTxn    bool
+		mirroredTxn   bool
+		expiredMarker string
+		txnStart      int64
+		txnCommands   []bisyncAofCommand
 	)
 
 	syncDelayTestkey := []byte(ro.cfg.SyncDelayTestKey)
@@ -519,6 +511,9 @@ func (ro *RedisOutput) parseAofReplayUnits(replayQuit usync.WaitCloser, reader *
 				return errors.Join(ErrCorrupted, fmt.Errorf("nested MULTI is not supported"))
 			}
 			inTxn = true
+			firstInTxn = true
+			mirroredTxn = false
+			expiredMarker = ""
 			txnStart = prevOffset
 			txnCommands = make([]bisyncAofCommand, 0, ro.cfg.BatchCmdCount)
 			prevOffset = endOffset
@@ -528,8 +523,10 @@ func (ro *RedisOutput) parseAofReplayUnits(replayQuit usync.WaitCloser, reader *
 			if !inTxn {
 				return errors.Join(ErrCorrupted, fmt.Errorf("EXEC without MULTI"))
 			}
-			if isBisyncMirroredTransaction(txnCommands) {
+			if mirroredTxn || isBisyncControlTransaction(txnCommands) {
 				// 已镜像过的事务直接吞掉，避免左右互相回放形成闭环。
+				// GC transactions have no marker; their namespace-only writes
+				// must also be suppressed or GC generates more replay journals.
 				bisyncTxnSuppressCounter.Add(1, ro.cfg.InputName, "ok")
 				inTxn = false
 				txnCommands = nil
@@ -556,6 +553,23 @@ func (ro *RedisOutput) parseAofReplayUnits(replayQuit usync.WaitCloser, reader *
 			inTxn = false
 			prevOffset = endOffset
 			continue
+		}
+
+		// A lazy expiry can propagate DEL/UNLINK of the old marker immediately
+		// before SET of that same marker. Inspect raw commands before filtering.
+		if inTxn && expiredMarker != "" {
+			if sCmd == "set" && len(argv) >= 2 && string(argv[0]) == expiredMarker {
+				marker, ok := parseBisyncMarkerCommand(bisyncAofCommand{Cmd: sCmd, Args: argv})
+				mirroredTxn = ok && marker.Version != "" && marker.RunID != "" && marker.Digest != ""
+			}
+			expiredMarker = ""
+		} else if inTxn && firstInTxn && sCmd != "select" && sCmd != "ping" {
+			firstInTxn = false
+			if (sCmd == "del" || sCmd == "unlink") && len(argv) == 1 && checkpoint.IsBisyncMarkerKey(string(argv[0])) {
+				expiredMarker = string(argv[0])
+			} else {
+				mirroredTxn = isBisyncMarkerCommand(bisyncAofCommand{Cmd: sCmd, Args: argv})
+			}
 		}
 
 		ignoresentinel := false
@@ -691,35 +705,8 @@ func (ro *RedisOutput) sendAofBisync(ctx context.Context, runID string, reader *
 }
 
 func (ro *RedisOutput) validateBisyncExecReplies(replies []interface{}, queued int) error {
-	// bisync 依赖 Redis 真实事务语义，这里显式校验 MULTI / QUEUED / EXEC 的完整返回形状，
-	// 避免 batcher 或代理层的异常被悄悄吞掉。
-	if len(replies) != queued+2 {
-		return fmt.Errorf("unexpected txn reply count: got=%d want=%d", len(replies), queued+2)
-	}
-	if ok, err := rediscommon.String(replies[0], nil); err != nil || !strings.EqualFold(ok, rediscommon.ReplyOk) {
-		return fmt.Errorf("unexpected MULTI reply: %v %w", replies[0], err)
-	}
-	for i := 1; i <= queued; i++ {
-		queuedReply, err := rediscommon.String(replies[i], nil)
-		if err != nil || !strings.EqualFold(queuedReply, "QUEUED") {
-			return fmt.Errorf("unexpected QUEUED reply at index=%d: %v %w", i, replies[i], err)
-		}
-	}
-
-	execReply, ok := replies[len(replies)-1].([]interface{})
-	if !ok {
-		if redisErr, ok := replies[len(replies)-1].(rediscommon.RedisError); ok {
-			return fmt.Errorf("transaction exec reply error: %w", redisErr)
-		}
-		return fmt.Errorf("unexpected EXEC reply type: %T value=%v", replies[len(replies)-1], replies[len(replies)-1])
-	}
-	if len(execReply) != queued {
-		return fmt.Errorf("unexpected EXEC inner reply count: got=%d want=%d", len(execReply), queued)
-	}
-	for _, reply := range execReply {
-		if redisErr, ok := reply.(rediscommon.RedisError); ok {
-			return fmt.Errorf("transaction command reply error: %w", redisErr)
-		}
+	if err := rediscommon.CheckTxnRepliesError(replies, queued); err != nil {
+		return fmt.Errorf("transaction command reply error: %w", err)
 	}
 	return nil
 }
@@ -732,10 +719,10 @@ func (ro *RedisOutput) newBisyncTxnBatcher(conn client.Redis) (rediscommon.CmdBa
 	return batcher, nil
 }
 
-func (ro *RedisOutput) dispatchBisyncUnit(conn client.Redis, runID string, unit *bisyncReplayUnit, latestCheckpoint bool) (*checkpoint.BisyncCommitRecord, rediscommon.CmdBatcher, int, error) {
+func (ro *RedisOutput) dispatchBisyncUnit(conn, metadata client.Redis, runID string, unit *bisyncReplayUnit, latestCheckpoint bool) (bisyncPipelineDispatch, error) {
 	batcher, err := ro.newBisyncTxnBatcher(conn)
 	if err != nil {
-		return nil, nil, 0, err
+		return bisyncPipelineDispatch{}, err
 	}
 
 	marker := checkpoint.BisyncMarker{
@@ -750,7 +737,7 @@ func (ro *RedisOutput) dispatchBisyncUnit(conn client.Redis, runID string, unit 
 	}
 	markerValue, err := checkpoint.EncodeBisyncMarker(marker)
 	if err != nil {
-		return nil, nil, 0, err
+		return bisyncPipelineDispatch{}, err
 	}
 	checkpointName := ro.bisyncCheckpointName()
 	recordKey := checkpoint.BisyncCommitRecordKey(checkpointName, unit.SlotTag, unit.Seq)
@@ -758,6 +745,7 @@ func (ro *RedisOutput) dispatchBisyncUnit(conn client.Redis, runID string, unit 
 		recordKey = checkpoint.BisyncLatestCheckpointKey(checkpointName, unit.SlotTag)
 	}
 	record := &checkpoint.BisyncCommitRecord{
+		Generation:  ro.bisyncGeneration.Load(),
 		Key:         recordKey,
 		RecordType:  "commit",
 		Version:     config.Version,
@@ -774,56 +762,85 @@ func (ro *RedisOutput) dispatchBisyncUnit(conn client.Redis, runID string, unit 
 		record.RecordType = "latest"
 	}
 
-	// 提交顺序固定为：
-	// marker -> business commands -> record -> (`pipeline`/`parallel` 模式额外写入 index)。
-	// 这样接收端既能识别镜像事务，也能在恢复时回放最新 frontier。
+	// Keep the marker first in the native business transaction so the
+	// reverse parser can suppress every successful write, even on partial EXEC.
 	if err := batcher.Put("set", []byte(checkpoint.BisyncMarkerKey(checkpointName, unit.SlotTag)), []byte(markerValue), []byte("px"), []byte(strconv.FormatInt(checkpoint.BisyncMarkerTTL.Milliseconds(), 10))); err != nil {
-		return nil, nil, 0, fmt.Errorf("queue bisync marker failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err)
+		return bisyncPipelineDispatch{}, fmt.Errorf("queue bisync marker failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err)
 	}
 	for _, cmd := range unit.Commands {
 		if err := batcher.Put(cmd.Cmd, bisyncArgsToInterfaces(cmd.Args)...); err != nil {
-			return nil, nil, 0, fmt.Errorf("queue business command failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmd(%s), unitCmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, cmd.Cmd, bisyncTxnDebugSummary(unit.Commands), err)
+			return bisyncPipelineDispatch{}, fmt.Errorf("queue business command failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmd(%s), unitCmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, cmd.Cmd, bisyncTxnDebugSummary(unit.Commands), err)
 		}
 	}
-	args := []interface{}{[]byte(record.Key)}
-	args = append(args, record.HashArgs()...)
-	if err := batcher.Put("hset", args...); err != nil {
-		return nil, nil, 0, fmt.Errorf("queue bisync record failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err)
-	}
+	guardKey := record.Key
 	if !latestCheckpoint {
-		if err := batcher.Put("zadd", []byte(checkpoint.BisyncCommitIndexKey(checkpointName, unit.SlotTag)), []byte(strconv.FormatInt(unit.Seq, 10)), []byte(record.Key)); err != nil {
-			return nil, nil, 0, fmt.Errorf("queue bisync commit index failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err)
-		}
+		guardKey = checkpoint.BisyncGCFrontierKey(checkpointName, unit.SlotTag)
 	}
-
+	guard, err := newReplayGuard(guardKey, strconv.FormatInt(unit.Seq, 10), fmt.Sprintf("run=%s generation=%d seq=%d slot=%d offsets=%d..%d digest=%s", runID, record.Generation, unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, unit.Digest))
+	if err != nil {
+		return bisyncPipelineDispatch{}, err
+	}
+	work := bisyncPipelineDispatch{unit: unit, record: record, queued: len(unit.Commands) + 1, guard: guard}
+	prior := ro.bisyncLater[unit.Seq]
+	if last := ro.bisyncLastBySlot[unit.Slot]; prior == nil && last > unit.Seq {
+		return work, fmt.Errorf("%w: earlier unit %d would reorder slot %d before confirmed unit %d", checkpoint.ErrBisyncJournalGap, unit.Seq, unit.Slot, last)
+	}
+	if prior != nil && (prior.Slot != record.Slot || prior.Generation != record.Generation || prior.StartOffset != record.StartOffset || prior.EndOffset != record.EndOffset || prior.Digest != record.Digest || prior.RunID != record.RunID) {
+		return work, fmt.Errorf("%w: replay disagrees with surviving journal %s", checkpoint.ErrBisyncJournalGap, prior.Key)
+	}
+	if err := guard.watch(batcher, 0); err != nil {
+		return work, err
+	}
+	reserved, err := guard.reserve(metadata, record)
+	if err != nil || !reserved {
+		return work, err
+	}
+	if prior != nil {
+		return work, fmt.Errorf("%w: journal disappeared before replay %s", checkpoint.ErrBisyncJournalGap, prior.Key)
+	}
 	sendOffsetGauge.Set(float64(unit.EndOffset), ro.cfg.InputName)
 	sendSizeCounter.Add(float64(unit.byteSize()), ro.cfg.InputName)
 	ro.sendCounterAdd(uint(len(unit.Commands)))
-
-	queuedCmds := len(unit.Commands) + 2
-	if !latestCheckpoint {
-		queuedCmds++
-	}
-
 	if err := batcher.Dispatch(); err != nil {
-		return nil, nil, 0, handleDirectError(err)
+		// Guarded clients already know the EXEC outcome here. Stop the
+		// sending lane before a later same-slot command can overtake a failure.
+		return work, guard.failed(metadata, nil, handleDirectError(err), len(unit.Commands), unit.Commands[0].Cmd, true)
 	}
-	return record, batcher, queuedCmds, nil
+	work.batcher = batcher
+	return work, nil
 }
 
-func (ro *RedisOutput) execBisyncUnit(conn client.Redis, runID string, unit *bisyncReplayUnit, latestCheckpoint bool) (*checkpoint.BisyncCommitRecord, rediscommon.CmdBatcher, error) {
-	record, batcher, queuedCmds, err := ro.dispatchBisyncUnit(conn, runID, unit, latestCheckpoint)
+func (ro *RedisOutput) confirmBisyncUnit(metadata client.Redis, work bisyncPipelineDispatch) error {
+	if work.batcher == nil {
+		return nil
+	} // Matching surviving journal after a gap.
+	replies, err := work.batcher.Receive()
+	if err == nil {
+		err = ro.validateBisyncExecReplies(replies, work.queued)
+	}
+	if err == nil {
+		exec := replies[len(replies)-1].([]interface{})
+		marker, e := rediscommon.String(exec[0], nil)
+		if e != nil || marker != "OK" {
+			err = fmt.Errorf("invalid mirror marker reply %v", exec[0])
+		}
+	}
 	if err != nil {
-		return nil, nil, err
+		return work.guard.failed(metadata, replies, err, len(work.unit.Commands), work.unit.Commands[0].Cmd, true)
 	}
-	replies, err := batcher.Receive()
-	if err != nil {
-		return nil, nil, handleDirectError(err)
+	keys := []string{work.record.Key}
+	if work.record.RecordType == "commit" {
+		keys = append(keys, checkpoint.BisyncCommitIndexKey(ro.bisyncCheckpointName(), work.unit.SlotTag))
 	}
-	if err := ro.validateBisyncExecReplies(replies, queuedCmds); err != nil {
-		return nil, nil, err
+	return work.guard.finish(metadata, keys, work.unit.Seq, work.record.HashArgs()...)
+}
+
+func (ro *RedisOutput) execBisyncUnit(conn client.Redis, runID string, unit *bisyncReplayUnit, latest bool) (*checkpoint.BisyncCommitRecord, error) {
+	work, err := ro.dispatchBisyncUnit(conn, conn, runID, unit, latest)
+	if err == nil {
+		err = ro.confirmBisyncUnit(conn, work)
 	}
-	return record, batcher, nil
+	return work.record, err
 }
 
 func (ro *RedisOutput) observeCommittedUnit(unit *bisyncReplayUnit) {
@@ -852,13 +869,12 @@ func (ro *RedisOutput) sendBisyncSync(replayWait usync.WaitCloser, runID string,
 			if !ok {
 				return nil
 			}
-			record, _, err := ro.execBisyncUnit(conn, runID, unit, true)
+			_, err := ro.execBisyncUnit(conn, runID, unit, true)
 			if err != nil {
 				bisyncTxnCommitCounter.Add(1, ro.cfg.InputName, "error")
 				failCounter.Add(float64(len(unit.Commands)), ro.cfg.InputName)
 				return fmt.Errorf("scheme1 sync commit failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err)
 			}
-			_ = record
 			bisyncTxnCommitCounter.Add(1, ro.cfg.InputName, "ok")
 			batchSendCounter.Add(1, ro.cfg.InputName, "yes", "ok")
 			succCounter.Add(float64(len(unit.Commands)), ro.cfg.InputName)
@@ -902,8 +918,10 @@ func (ro *RedisOutput) sendBisyncPipeline(replayWait usync.WaitCloser, runID str
 	}
 	inflight := make(chan bisyncPipelineDispatch, windowSize)
 	receiveDone := make(chan error, 1)
+	receiverStopped := make(chan struct{})
 
 	usync.SafeGo(func() {
+		defer close(receiverStopped)
 		err := ro.receiveBisyncPipeline(replayWait, coordinator, inflight)
 		if err != nil {
 			replayWait.Close(err)
@@ -915,7 +933,12 @@ func (ro *RedisOutput) sendBisyncPipeline(replayWait usync.WaitCloser, runID str
 		receiveDone <- err
 	})
 
-	sendErr := ro.dispatchBisyncPipeline(replayWait, conn, runID, unitBuf, inflight)
+	// Metadata responses must never consume a queued business EXEC reply.
+	prepareConn, sendErr := ro.NewRedisConn(replayWait.Context())
+	if sendErr == nil {
+		defer prepareConn.Close()
+		sendErr = ro.dispatchBisyncPipeline(replayWait, conn, prepareConn, runID, unitBuf, inflight, receiverStopped)
+	}
 	close(inflight)
 	receiveErr := <-receiveDone
 	if sendErr != nil {
@@ -933,29 +956,23 @@ func (ro *RedisOutput) sendBisyncPipeline(replayWait usync.WaitCloser, runID str
 	return replayWait.Error()
 }
 
-func (ro *RedisOutput) dispatchBisyncPipeline(replayWait usync.WaitCloser, conn client.Redis, runID string, unitBuf chan *bisyncReplayUnit, inflight chan<- bisyncPipelineDispatch) error {
+func (ro *RedisOutput) dispatchBisyncPipeline(replayWait usync.WaitCloser, conn, prepareConn client.Redis, runID string, unitBuf chan *bisyncReplayUnit, inflight chan<- bisyncPipelineDispatch, receiverStopped <-chan struct{}) error {
 	for {
 		select {
 		case unit, ok := <-unitBuf:
 			if !ok {
 				return nil
 			}
-			record, batcher, queued, err := ro.dispatchBisyncUnit(conn, runID, unit, false)
+			dispatched, err := ro.dispatchBisyncUnit(conn, prepareConn, runID, unit, false)
 			if err != nil {
 				bisyncTxnCommitCounter.Add(1, ro.cfg.InputName, "error")
 				failCounter.Add(float64(len(unit.Commands)), ro.cfg.InputName)
 				return fmt.Errorf("scheme1 pipeline dispatch failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err)
 			}
-			dispatched := bisyncPipelineDispatch{
-				unit:    unit,
-				record:  record,
-				batcher: batcher,
-				queued:  queued,
-			}
 			select {
 			case inflight <- dispatched:
-			case <-replayWait.Done():
-				return replayWait.Error()
+			case <-receiverStopped:
+				return fmt.Errorf("pipeline receiver stopped before confirming %s", dispatched.guard.attempt)
 			}
 		case <-replayWait.Done():
 			return replayWait.Error()
@@ -966,27 +983,32 @@ func (ro *RedisOutput) dispatchBisyncPipeline(replayWait usync.WaitCloser, conn 
 func (ro *RedisOutput) receiveBisyncPipeline(replayWait usync.WaitCloser, coordinator *bisyncFrontierCoordinator, inflight <-chan bisyncPipelineDispatch) error {
 	frontierTicker := time.NewTicker(bisyncFrontierFlushInterval)
 	defer frontierTicker.Stop()
+	// Even after the first failure, consume all dispatched replies. A later
+	// success still needs its journal, while the gap prevents frontier GC.
+	var firstErr error
+	failed := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+			replayWait.Close(err)
+		}
+	}
 
 	for {
 		select {
 		case dispatched, ok := <-inflight:
 			if !ok {
-				return nil
+				return firstErr
 			}
 			unit := dispatched.unit
-			replies, err := dispatched.batcher.Receive()
-			if err != nil {
+			if err := ro.confirmBisyncUnit(coordinator.conn, dispatched); err != nil {
 				bisyncTxnCommitCounter.Add(1, ro.cfg.InputName, "error")
 				failCounter.Add(float64(len(unit.Commands)), ro.cfg.InputName)
-				return fmt.Errorf("scheme1 pipeline receive failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), handleDirectError(err))
-			}
-			if err := ro.validateBisyncExecReplies(replies, dispatched.queued); err != nil {
-				bisyncTxnCommitCounter.Add(1, ro.cfg.InputName, "error")
-				failCounter.Add(float64(len(unit.Commands)), ro.cfg.InputName)
-				return fmt.Errorf("scheme1 pipeline exec failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err)
+				failed(fmt.Errorf("confirm pipeline unit %d: %w", unit.Seq, err))
+				continue
 			}
 			if err := coordinator.onCommitted(dispatched.record); err != nil {
-				return err
+				failed(err)
+				continue
 			}
 			bisyncTxnCommitCounter.Add(1, ro.cfg.InputName, "ok")
 			batchSendCounter.Add(1, ro.cfg.InputName, "yes", "ok")
@@ -996,10 +1018,9 @@ func (ro *RedisOutput) receiveBisyncPipeline(replayWait usync.WaitCloser, coordi
 			ro.bisyncOffset.Store(coordinator.frontier.Offset)
 		case <-frontierTicker.C:
 			if err := coordinator.flush(); err != nil {
-				return err
+				failed(err)
+				continue
 			}
-		case <-replayWait.Done():
-			return replayWait.Error()
 		}
 	}
 }
@@ -1045,6 +1066,7 @@ func (fc *bisyncFrontierCoordinator) onCommitted(record *checkpoint.BisyncCommit
 		}
 		advanced = append(advanced, rec)
 		fc.pending.Delete(nextSeq)
+		fc.frontier.Generation = rec.Generation
 		fc.frontier.RunID = rec.RunID
 		fc.frontier.UnitSeq = rec.UnitSeq
 		fc.frontier.Offset = rec.EndOffset
@@ -1084,37 +1106,15 @@ func (fc *bisyncFrontierCoordinator) flush() error {
 	fc.advanced = nil
 	fc.lastFlush = time.Now()
 
-	keys := make([]string, 0, len(advanced))
-	indexMembers := make(map[string][]interface{})
-	for _, record := range advanced {
-		// Only commit journal keys are safe to delete here; other checkpoint
-		// variants, such as latest snapshots, are managed by different flows.
-		if checkpoint.IsBisyncCommitKey(record.Key) {
-			keys = append(keys, record.Key)
-			indexKey := checkpoint.BisyncCommitIndexKey(fc.checkpointName, checkpoint.BisyncSlotTag(record.Slot))
-			indexMembers[indexKey] = append(indexMembers[indexKey], record.Key)
-		}
+	// GC is best effort, but every deleted journal must have a slot-local fence
+	// in the same Redis transaction. If a slot failover loses the fence, it also
+	// loses the deletion and recovery can still rebuild from the journal.
+	deleted, err := checkpoint.SaveBisyncGCFrontierAndDeleteCommits(fc.conn, fc.checkpointName, &fc.frontier, advanced)
+	if err != nil {
+		fc.logger.Warnf("save bisync GC frontier and delete commits failed: frontierSeq(%d), deleted(%d), err(%v)", fc.frontier.UnitSeq, deleted, err)
 	}
-	if len(keys) > 0 {
-		// Journal cleanup is best effort. A later recovery pass can tolerate
-		// stale records, but it cannot reconstruct a frontier that was never saved.
-		if err := checkpoint.DeleteBisyncCommitKeys(fc.conn, keys); err != nil {
-			fc.logger.Warnf("delete bisync commit records failed: frontierSeq(%d), err(%v)", fc.frontier.UnitSeq, err)
-		} else {
-			bisyncCommitGCCounter.Add(float64(len(keys)), fc.inputName)
-		}
-		batcher := fc.conn.NewBatcher(false)
-		for indexKey, members := range indexMembers {
-			args := append([]interface{}{indexKey}, members...)
-			if err := batcher.Put("zrem", args...); err != nil {
-				fc.logger.Warnf("queue bisync commit index delete failed: frontierSeq(%d), key(%s), err(%v)", fc.frontier.UnitSeq, indexKey, err)
-			}
-		}
-		if batcher.Len() > 0 {
-			if _, err := batcher.Exec(); err != nil {
-				fc.logger.Warnf("delete bisync commit indexes failed: frontierSeq(%d), err(%v)", fc.frontier.UnitSeq, err)
-			}
-		}
+	if deleted > 0 {
+		bisyncCommitGCCounter.Add(float64(deleted), fc.inputName)
 	}
 	return nil
 }
@@ -1172,7 +1172,7 @@ func (ro *RedisOutput) bisyncPipelineWorkerCount(ctx context.Context) int {
 
 // sendBisyncParallel 负责以“同 slot 串行、跨 slot 并行”的方式回放 bisync unit，
 // 并在提交完成后统一推进 frontier，兼顾回放吞吐和 checkpoint 连续性。
-func (ro *RedisOutput) sendBisyncParallel(replayWait usync.WaitCloser, runID string, unitBuf chan *bisyncReplayUnit) error {
+func (ro *RedisOutput) sendBisyncParallel(replayWait usync.WaitCloser, runID string, unitBuf chan *bisyncReplayUnit) (runErr error) {
 	// `parallel` 模式把“按 slot 派发事务”和“统一推进 frontier”拆开：
 	// 1. 同一个 slot 哈希到固定 lane 串行提交，避免为每个 slot 常驻一个 worker，
 	//    也避免 standalone 模式下并发 Receive 同一个连接；
@@ -1257,44 +1257,11 @@ func (ro *RedisOutput) sendBisyncParallel(replayWait usync.WaitCloser, runID str
 						return
 					}
 
-					// 先把一个 replay unit 对应的 marker、业务命令和 commit record 整体排入 pipeline，
-					// 确保目标端看到的是一个完整的“可抑制镜像事务”。
-					record, batcher, queued, err := ro.dispatchBisyncUnit(workerConn, runID, unit, false)
+					record, err := ro.execBisyncUnit(workerConn, runID, unit, false)
+					sendBisyncCommitResult(replayWait, results, bisyncCommitResult{unit: unit, record: record, err: err})
 					if err != nil {
-						sendBisyncCommitResult(replayWait, results, bisyncCommitResult{
-							unit: unit,
-							err:  fmt.Errorf("scheme1 parallel queue failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err),
-						})
 						return
 					}
-
-					// 同一个 worker 在 queue 之后立刻 Receive，
-					// 这样该 slot 的协议读写始终保持串行，避免不同 unit 的回复交错污染连接状态。
-					replies, err := batcher.Receive()
-					if err != nil {
-						sendBisyncCommitResult(replayWait, results, bisyncCommitResult{
-							unit:   unit,
-							record: record,
-							err:    fmt.Errorf("scheme1 parallel receive failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), handleDirectError(err)),
-						})
-						return
-					}
-					// 回复必须与“marker + 命令 + commit”完全对齐，
-					// 否则说明这次镜像事务没有完整生效，不能让 frontier 继续前移。
-					if err := ro.validateBisyncExecReplies(replies, queued); err != nil {
-						sendBisyncCommitResult(replayWait, results, bisyncCommitResult{
-							unit:   unit,
-							record: record,
-							err:    fmt.Errorf("scheme1 parallel exec failed: unitSeq(%d), slot(%d), offsets(%d,%d), cmds(%s), err(%w)", unit.Seq, unit.Slot, unit.StartOffset, unit.EndOffset, bisyncCommandSummary(unit.Commands), err),
-						})
-						return
-					}
-					// 只有完整提交成功的 unit 才允许上报给 coordinator，
-					// 这样 frontier 面对的始终是已确认落地的结果，而不是中间态。
-					sendBisyncCommitResult(replayWait, results, bisyncCommitResult{
-						unit:   unit,
-						record: record,
-					})
 				case <-replayWait.Done():
 					return
 				}
@@ -1340,6 +1307,14 @@ func (ro *RedisOutput) sendBisyncParallel(replayWait usync.WaitCloser, runID str
 			close(results)
 		}()
 	}
+	defer func() {
+		if runErr != nil {
+			replayWait.Close(runErr)
+		}
+		closeWorkers()
+		for range results {
+		} // unblock workers with completed durable outcomes
+	}()
 	finishResults := func() error {
 		if err := coordinator.flush(); err != nil {
 			return err
@@ -1405,6 +1380,19 @@ func (ro *RedisOutput) sendBisyncParallel(replayWait usync.WaitCloser, runID str
 	}
 }
 
+func (ro *RedisOutput) setBisyncLater(records map[int64]*checkpoint.BisyncCommitRecord) {
+	ro.bisyncLater = records
+	ro.bisyncLastBySlot = nil
+	if len(records) > 0 {
+		ro.bisyncLastBySlot = make(map[uint16]int64)
+		for seq, r := range records {
+			if seq > ro.bisyncLastBySlot[r.Slot] {
+				ro.bisyncLastBySlot[r.Slot] = seq
+			}
+		}
+	}
+}
+
 func (ro *RedisOutput) bisyncStartPoint(ctx context.Context, runIDs []string) (StartPoint, int64, bool, error) {
 	// 启动恢复点分两种恢复面：
 	// `sync` 直接读取每个 slot 的 latest；
@@ -1417,89 +1405,55 @@ func (ro *RedisOutput) bisyncStartPoint(ctx context.Context, runIDs []string) (S
 	defer cli.Close()
 
 	checkpointName := ro.bisyncCheckpointName()
-	// Fresh namespaces only persist the mode marker at the root hash. In that case
-	// there is no authoritative recovery state yet, so avoid scanning all 16384
-	// slot records on cluster startup and fall back to an initial full sync.
 	cpi, dbID, err := checkpoint.GetCheckpoint(cli, checkpointName, runIDs)
 	if err != nil {
 		return sp, 0, false, err
 	}
-	if cpi == nil || cpi.RunId == "?" {
-		ro.logger.Infof("bisync startpoint empty: checkpoint(%s), runIDs(%v)", checkpointName, runIDs)
-		return sp, 0, false, nil
-	}
-	rootStartPoint := StartPoint{DbId: dbID, RunId: cpi.RunId, Offset: cpi.Offset}
-
 	slots := ro.bisyncRecoverySlots()
 	if ro.cfg.ReplayMode.UsesFrontier() {
-		if sp, seq, ok := ro.bisyncFrontierMissFastPath(rootStartPoint, runIDs); ok {
-			return sp, seq, true, nil
-		}
 		begin := time.Now()
-		snapshotKey := checkpoint.BisyncFrontierKey(checkpointName)
-		snapshot, err := checkpoint.LoadBisyncFrontierSnapshot(cli, snapshotKey, runIDs)
-		if err != nil {
-			return sp, 0, false, err
-		}
-		minSeq := int64(1)
-		if snapshot != nil && snapshot.UnitSeq > 0 {
-			minSeq = snapshot.UnitSeq + 1
-		}
-		records, err := checkpoint.LoadBisyncCommitRecords(cli, checkpointName, slots, runIDs, minSeq)
-		if err != nil {
-			return sp, 0, false, err
-		}
-		ro.logger.Infof("bisync startpoint parallel: checkpoint(%s), slots(%d), snapshot(%+v), records(%d), minSeq(%d), runIDs(%v)", checkpointName, len(slots), snapshot, len(records), minSeq, runIDs)
-		frontier, err := checkpoint.RebuildBisyncFrontier(snapshot, records)
+		frontier, covered, later, err := checkpoint.LoadBisyncReplayFrontier(cli, checkpointName, slots, runIDs, cpi)
 		bisyncFrontierRebuildGauge.Set(time.Since(begin).Seconds(), ro.cfg.InputName)
-		if err != nil {
+		if err != nil || frontier == nil {
 			return sp, 0, false, err
 		}
-		if frontier != nil && frontier.UnitSeq > 0 {
-			ro.clearBisyncFrontierMiss(rootStartPoint.RunId)
-			sp = StartPoint{DbId: 0, RunId: frontier.RunID, Offset: frontier.Offset}
-			if sp.RunId == "" && len(runIDs) > 0 {
-				sp.RunId = runIDs[0]
-			}
-			if ro.bisyncRootCheckpointNewer(rootStartPoint, sp, runIDs) {
-				ro.logger.Infof("bisync startpoint parallel root override: checkpoint(%s), root(%+v), frontier(%+v)", checkpointName, rootStartPoint, sp)
-				return rootStartPoint, 0, true, nil
-			}
-			// Recovery may consume the first post-snapshot journal records to rebuild
-			// the durable frontier. Once that frontier is selected, those journal
-			// keys are stale and should not survive as residual metadata.
-			ro.cleanupRecoveredBisyncCommitRecords(cli, checkpointName, frontier, records)
-			ro.logger.Infof("bisync startpoint parallel selected: checkpoint(%s), start(%+v), seq(%d)", checkpointName, sp, frontier.UnitSeq)
-			return sp, frontier.UnitSeq, true, nil
+		ro.setBisyncLater(later)
+		ro.bisyncGeneration.Store(frontier.Generation)
+		sp = StartPoint{DbId: 0, RunId: frontier.RunID, Offset: frontier.Offset}
+		if frontier.UnitSeq == 0 && cpi != nil {
+			sp.DbId = dbID
 		}
-		ro.markBisyncFrontierMiss(rootStartPoint.RunId)
-		ro.logger.Warnf("bisync startpoint parallel miss: checkpoint(%s), slots(%d), runIDs(%v)", checkpointName, len(slots), runIDs)
-		ro.logger.Infof("bisync startpoint parallel fallback: checkpoint(%s), start(%+v)", checkpointName, rootStartPoint)
-		return rootStartPoint, 0, true, nil
+		ro.cleanupRecoveredBisyncCommitRecords(cli, checkpointName, frontier, covered)
+		ro.logger.Infof("bisync startpoint: checkpoint(%s), generation(%d), seq(%d), start(%+v)", checkpointName, frontier.Generation, frontier.UnitSeq, sp)
+		return sp, frontier.UnitSeq, true, nil
 	}
 
-	best, recordCount, err := checkpoint.LoadBisyncLatestStartRecord(cli, checkpointName, slots, runIDs)
+	best, recordCount, err := checkpoint.LoadBisyncRecoveryLatest(cli, checkpointName, slots, runIDs, cpi)
 	if err != nil {
 		return sp, 0, false, err
 	}
 	ro.logger.Infof("bisync startpoint latest: mode(%s), checkpoint(%s), slots(%d), latestRecords(%d), runIDs(%v)", ro.cfg.ReplayMode, checkpointName, len(slots), recordCount, runIDs)
+	useRoot, err := checkpoint.BisyncLatestUsesRoot(cpi, best, runIDs, true)
+	if err != nil {
+		return sp, 0, false, err
+	}
+	if useRoot {
+		runID := cpi.BisyncRootRunID
+		if runID == "" {
+			runID = cpi.RunId
+		}
+		sp = StartPoint{DbId: dbID, RunId: runID, Offset: cpi.Offset}
+		ro.bisyncGeneration.Store(cpi.BisyncGeneration)
+		ro.logger.Infof("bisync startpoint latest root selected: checkpoint(%s), start(%+v)", checkpointName, sp)
+		return sp, 0, true, nil
+	}
 	if best == nil {
-		ro.logger.Infof("bisync startpoint latest fallback: mode(%s), checkpoint(%s), start(%+v)", ro.cfg.ReplayMode, checkpointName, rootStartPoint)
-		return rootStartPoint, 0, true, nil
+		return sp, 0, false, nil
 	}
 	sp = StartPoint{DbId: 0, RunId: best.RunID, Offset: best.EndOffset}
-	if ro.bisyncRootCheckpointNewer(rootStartPoint, sp, runIDs) {
-		ro.logger.Infof("bisync startpoint latest root override: mode(%s), checkpoint(%s), root(%+v), latest(%+v), seq(%d), slot(%d)", ro.cfg.ReplayMode, checkpointName, rootStartPoint, sp, best.UnitSeq, best.Slot)
-		return rootStartPoint, 0, true, nil
-	}
+	ro.bisyncGeneration.Store(best.Generation)
 	ro.logger.Infof("bisync startpoint latest selected: mode(%s), checkpoint(%s), start(%+v), seq(%d), slot(%d)", ro.cfg.ReplayMode, checkpointName, sp, best.UnitSeq, best.Slot)
 	return sp, best.UnitSeq, true, nil
-}
-
-func (ro *RedisOutput) bisyncRootCheckpointNewer(root StartPoint, selected StartPoint, runIDs []string) bool {
-	return root.RunId != "" &&
-		root.Offset > selected.Offset &&
-		checkpoint.MatchBisyncRunID(root.RunId, runIDs)
 }
 
 func (ro *RedisOutput) cleanupRecoveredBisyncCommitRecords(cli client.Redis, checkpointName string, frontier *checkpoint.BisyncFrontierSnapshot, records []*checkpoint.BisyncCommitRecord) {
@@ -1507,84 +1461,13 @@ func (ro *RedisOutput) cleanupRecoveredBisyncCommitRecords(cli client.Redis, che
 		return
 	}
 
-	keys := make([]string, 0, len(records))
-	indexMembers := make(map[string][]interface{})
-	seen := make(map[string]struct{}, len(records))
-	for _, record := range records {
-		if record == nil || record.UnitSeq <= 0 || record.UnitSeq > frontier.UnitSeq || !checkpoint.IsBisyncCommitKey(record.Key) {
-			continue
-		}
-		if _, ok := seen[record.Key]; ok {
-			continue
-		}
-		seen[record.Key] = struct{}{}
-		keys = append(keys, record.Key)
-		indexKey := checkpoint.BisyncCommitIndexKey(checkpointName, checkpoint.BisyncSlotTag(record.Slot))
-		indexMembers[indexKey] = append(indexMembers[indexKey], record.Key)
+	deleted, err := checkpoint.SaveBisyncGCFrontierAndDeleteCommits(cli, checkpointName, frontier, records)
+	if err != nil {
+		ro.logger.Warnf("save recovered bisync GC frontier and delete commits failed: checkpoint(%s), frontierSeq(%d), deleted(%d), err(%v)", checkpointName, frontier.UnitSeq, deleted, err)
 	}
-	if len(keys) == 0 {
-		return
+	if deleted > 0 {
+		bisyncCommitGCCounter.Add(float64(deleted), ro.cfg.InputName)
 	}
-
-	if err := checkpoint.DeleteBisyncCommitKeys(cli, keys); err != nil {
-		ro.logger.Warnf("delete recovered bisync commit records failed: checkpoint(%s), frontierSeq(%d), err(%v)", checkpointName, frontier.UnitSeq, err)
-	} else {
-		bisyncCommitGCCounter.Add(float64(len(keys)), ro.cfg.InputName)
-	}
-
-	batcher := cli.NewBatcher(false)
-	for indexKey, members := range indexMembers {
-		args := append([]interface{}{indexKey}, members...)
-		if err := batcher.Put("zrem", args...); err != nil {
-			ro.logger.Warnf("queue recovered bisync commit index delete failed: checkpoint(%s), frontierSeq(%d), key(%s), err(%v)", checkpointName, frontier.UnitSeq, indexKey, err)
-		}
-	}
-	if batcher.Len() == 0 {
-		return
-	}
-	if _, err := batcher.Exec(); err != nil {
-		ro.logger.Warnf("delete recovered bisync commit indexes failed: checkpoint(%s), frontierSeq(%d), err(%v)", checkpointName, frontier.UnitSeq, err)
-	}
-}
-
-func (ro *RedisOutput) markBisyncFrontierMiss(runID string) {
-	if runID == "" || runID == "?" {
-		return
-	}
-	ro.bisyncMissGuard.Lock()
-	ro.bisyncMissRunID = runID
-	ro.bisyncMissGuard.Unlock()
-}
-
-func (ro *RedisOutput) clearBisyncFrontierMiss(runID string) {
-	ro.bisyncMissGuard.Lock()
-	defer ro.bisyncMissGuard.Unlock()
-	if runID == "" || ro.bisyncMissRunID == runID {
-		ro.bisyncMissRunID = ""
-	}
-}
-
-func (ro *RedisOutput) bisyncFrontierMissFastPath(root StartPoint, runIDs []string) (StartPoint, int64, bool) {
-	if root.RunId == "" || root.RunId == "?" || !checkpoint.MatchBisyncRunID(root.RunId, runIDs) {
-		return StartPoint{}, 0, false
-	}
-	ro.bisyncMissGuard.RLock()
-	missRunID := ro.bisyncMissRunID
-	ro.bisyncMissGuard.RUnlock()
-	if missRunID != root.RunId {
-		return StartPoint{}, 0, false
-	}
-
-	seq := ro.bisyncSeq.Load()
-	offset := ro.bisyncOffset.Load()
-	if seq > 0 && offset > root.Offset {
-		sp := StartPoint{DbId: 0, RunId: root.RunId, Offset: offset}
-		ro.logger.Infof("bisync startpoint parallel fast-path: checkpoint(%s), start(%+v), seq(%d), reason(cached-miss)", ro.bisyncCheckpointName(), sp, seq)
-		return sp, seq, true
-	}
-
-	ro.logger.Infof("bisync startpoint parallel fast-path fallback: checkpoint(%s), start(%+v), reason(cached-miss)", ro.bisyncCheckpointName(), root)
-	return root, 0, true
 }
 
 func (ro *RedisOutput) bisyncRecoverySlots() []uint16 {

@@ -3,6 +3,7 @@ package conn
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -22,10 +23,11 @@ const (
 )
 
 type RedisConn struct {
-	guard       sync.RWMutex
-	protoReader *proto.Reader
-	protoWriter *proto.Writer
-	conn        net.Conn
+	guard          sync.RWMutex
+	pendingReplies atomic.Int64
+	protoReader    *proto.Reader
+	protoWriter    *proto.Writer
+	conn           net.Conn
 	// @TODO
 	// readTimeout  time.Duration
 	// writeTimeout time.Duration
@@ -142,6 +144,9 @@ func (r *RedisConn) send(cmd string, args ...interface{}) error {
 	argsInterface[0] = cmd
 	copy(argsInterface[1:], args)
 	err := r.protoWriter.WriteArgs(argsInterface)
+	if err == nil {
+		r.pendingReplies.Add(1)
+	}
 	return err
 }
 
@@ -172,7 +177,11 @@ func (r *RedisConn) Receive() (interface{}, error) {
 }
 
 func (r *RedisConn) receive() (interface{}, error) {
-	return r.protoReader.ReadReply()
+	reply, err := r.protoReader.ReadReply()
+	if r.pendingReplies.Load() > 0 {
+		r.pendingReplies.Add(-1)
+	}
+	return reply, err
 }
 
 func (r *RedisConn) ReceiveString() (string, error) {
@@ -218,9 +227,13 @@ type batcher struct {
 }
 
 type txnBatcher struct {
-	conn    *RedisConn
-	cmds    []string
-	cmdArgs [][]interface{}
+	watch          *common.HashFieldWatch
+	watchOnce      sync.Once
+	watchedReplies []interface{}
+	watchedErr     error
+	conn           *RedisConn
+	cmds           []string
+	cmdArgs        [][]interface{}
 }
 
 func (tb *batcher) Put(cmd string, args ...interface{}) error {
@@ -309,9 +322,41 @@ func (tb *batcher) Dispatch() error {
 	return nil
 }
 
+func (tb *txnBatcher) WatchHashField(w common.HashFieldWatch) error {
+	tb.watch = &w
+	return nil
+}
+
 func (tb *txnBatcher) Dispatch() error {
 	if len(tb.cmds) == 0 {
 		return nil
+	}
+
+	if tb.watch != nil {
+		tb.watchOnce.Do(func() {
+			tb.conn.guard.Lock()
+			defer tb.conn.guard.Unlock()
+			if tb.conn.pendingReplies.Load() != 0 {
+				tb.watchedErr = errors.Join(common.ErrTxnNotExecuted, errors.New("cannot watch with unread Redis replies"))
+				return
+			}
+			// Read the complete frame here so another pipelined batch cannot
+			// consume this transaction's HGET or EXEC reply on the shared socket.
+			wire := common.TxnWire{
+				Reader: tb.conn.protoReader.BufioReader(),
+				Send:   tb.conn.send, Flush: tb.conn.flush, Discard: func() { _ = tb.conn.Close() },
+				Receive: func() (interface{}, error) {
+					reply, err := tb.conn.receive()
+					var redisErr proto.RedisError
+					if errors.As(err, &redisErr) {
+						return common.RedisError(redisErr), nil
+					}
+					return reply, err
+				},
+			}
+			tb.watchedReplies, tb.watchedErr = tb.watch.Exec(wire, tb.cmds, tb.cmdArgs, false)
+		})
+		return tb.watchedErr
 	}
 
 	tb.conn.guard.Lock()
@@ -363,6 +408,12 @@ func (tb *batcher) Receive() ([]interface{}, error) {
 }
 
 func (tb *txnBatcher) Receive() ([]interface{}, error) {
+	if tb.watch != nil {
+		if err := tb.Dispatch(); err != nil {
+			return nil, err
+		}
+		return tb.watchedReplies, tb.watchedErr
+	}
 	replies := []interface{}{}
 	if len(tb.cmds) == 0 {
 		return replies, nil
@@ -376,8 +427,16 @@ func (tb *txnBatcher) Receive() ([]interface{}, error) {
 				replies = append(replies, nil)
 				continue
 			}
-			tb.conn.Close()
-			return nil, err
+			var redisErr proto.RedisError
+			if errors.As(err, &redisErr) {
+				// Keep draining the fixed MULTI/<cmds>/EXEC reply framing on
+				// server-level Redis errors (e.g., NOPERM/EXECABORT) so the
+				// connection stays aligned instead of closing shared conns.
+				rpl = common.RedisError(redisErr)
+			} else {
+				tb.conn.Close()
+				return nil, err
+			}
 		}
 
 		rpl, err = common.HandleReply(rpl)
@@ -389,7 +448,7 @@ func (tb *txnBatcher) Receive() ([]interface{}, error) {
 		replies = append(replies, rpl)
 	}
 	if err := common.CheckTxnRepliesError(replies, len(tb.cmds)); err != nil {
-		return nil, err
+		return nil, &common.TxnReplyError{Replies: replies, Cause: err}
 	}
 	return replies, nil
 }

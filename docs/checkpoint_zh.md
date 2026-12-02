@@ -11,11 +11,12 @@
   - [4. bisync 的 checkpoint key](#4-bisync-的-checkpoint-key)
     - [4.1 bisync namespace root: `checkpointName`](#41-bisync-namespace-root-checkpointname)
     - [4.2 `checkpointName:frontier`](#42-checkpointnamefrontier)
-    - [4.3 `marker:{slotTag}`](#43-markerslottag)
-    - [4.4 `latest:{slotTag}`](#44-latestslottag)
-    - [4.5 `commit:{slotTag}:<unitSeq>`](#45-commitslottagunitseq)
-    - [4.6 `index:{slotTag}`](#46-indexslottag)
-    - [4.7 `rdb:{slotTag}:<unitSeq>`](#47-rdbslottagunitseq)
+    - [4.3 `frontier:{slotTag}`](#43-frontierslottag)
+    - [4.4 `marker:{slotTag}`](#44-markerslottag)
+    - [4.5 `latest:{slotTag}`](#45-latestslottag)
+    - [4.6 `commit:{slotTag}:<unitSeq>`](#46-commitslottagunitseq)
+    - [4.7 `index:{slotTag}`](#47-indexslottag)
+    - [4.8 `rdb:{slotTag}:<unitSeq>`](#48-rdbslottagunitseq)
   - [5. bisync sync：启动恢复与运行更新](#5-bisync-sync启动恢复与运行更新)
     - [5.1 启动恢复](#51-启动恢复)
     - [5.2 运行更新](#52-运行更新)
@@ -105,6 +106,8 @@ HASH
 
 - 建立 `runId -> checkpointName` 的映射
 - 启动恢复时，先通过这个 key 找到当前 source runId 对应的 checkpoint root
+
+`GetCheckpointHash` 要求当前 runId 非空，查不到映射时可按传入的前一 runId 回查。ID 列表为空或当前 runId 为空时，函数在访问 Redis 前返回错误。所有传入的 ID 均无映射时返回 `("", "", nil)`。
 
 例子：
 
@@ -266,25 +269,15 @@ HSET redis-gunyu-checkpoint \
    - 这里 checkpoint 更新和业务命令不在同一个事务边界
    - 所以只能说这是“尽量靠后的恢复点”
 
-2. 事务模式
+2. 开启持久续传的事务模式
 
-   业务命令与 checkpoint 更新放在同一个 `MULTI/EXEC` 里。
+   GunYu 在发送原生业务事务前持久写入 `replay_pending:<runId>`。完整校验 EXEC 结果后，通过 Redis 脚本发布 run ID、版本和结束 offset，并清除本次预留。读到源 MULTI 时，前一批最多确认到 MULTI 之前，本源事务只在 EXEC 后确认。普通回放在同一输入上等待该批确认后再发下一批，pipeline 配置也遵守这一顺序。
 
-   示例：
+   standalone 在 DB 0 的断点 hash 保存该输入的待确认记录和已确认上界，确认脚本将普通根写入该批最终选中的 DB。Redis Cluster 将待确认字段和已确认 offset 写入业务键所在槽的 `redis-gunyu-checkpoint:txn:{slotTag}:<checkpointName>`，随后更新普通根。启动同时检查各槽凭据和根。跨槽源事务会在派发前返回错误。迁槽或根更新丢回复后，应一并检查槽内凭据。
 
-   ```redis
-   MULTI
-   SET user:1 v1
-   SET user:2 v2
-   HSET redis-gunyu-checkpoint r1_runid r1 r1_version 1
-   HSET redis-gunyu-checkpoint r1_offset 500123
-   EXEC
-   ```
+   完整的 EXECABORT，以及单条内置 INCRBY 因类型、整数解析或溢出而被拒，都可以释放预留。其余结果不明时保留无 TTL 的待确认字段。恢复错误包含 DB 或槽、run ID、偏移、摘要和尝试标识，完整 EXEC 回包还会留下逐条成功或失败结果。先停止写入者，保留源 AOF 和目标数据，核对该批已生效的命令后再人工解除。直接重放整批可能重复执行非幂等写入。
 
-   这样语义更强：
-
-   - 业务命令成功
-   - checkpoint 一定也同步推进到对应 offset
+   普通事务续传和三个双向 AOF 模式都在执行业务的物理连接上核验预留。GunYu 先执行 `WATCH`，通过 `HGET` 核对本次尝试标识，并收到 `MULTI` 的成功回复，随后发送业务命令。单机目标在 DB 0 监听预留，再切回业务 DB。预留消失或被替换时停止该批。同一 hash 的并发更新导致 EXEC 返回空结果时，最多尝试 16 次，每次重新核对预留。Cluster 只有在确定事务尚未执行后才能跟随重定向，新节点必须核对同一次尝试。业务命令及居首的双向 marker 保持原生事务顺序。目标 ACL 需要允许 `WATCH`、`MULTI`、`EXEC`，以及清理使用的 `DISCARD`、`UNWATCH`。滚动升级时须先停止旧写入者再启用此保护，断点格式兼容。接入自定义事务 batcher 的调用方需要为此 AOF 路径实现 `WatchHashField(common.HashFieldWatch) error` 接口，GunYu 会在创建预留之前核对此能力。
 
 ## 4. bisync 的 checkpoint key
 
@@ -325,6 +318,8 @@ HASH
 
 - `bisync_mode`
 - `bisync_mode_mtime`
+- `<runId>_bisync_generation`：已完成的 RDB 代次
+- `<runId>_bisync_root_run_id`：建立这条边界的源复制 ID，PSYNC 改名时保留
 
 例子：
 
@@ -373,6 +368,7 @@ HASH
 
 - `version`
 - `run_id`
+- `bisync_generation`
 - `unit_seq`
 - `end_offset`
 - `mtime`
@@ -394,9 +390,51 @@ HSET redis-gunyu-checkpoint-bisync:aa11bb22cc33:frontier \
 - 它对应 source offset `123456`
 - 这个点之前的 unit 都已经被 authoritative 地并入恢复面
 
-`frontier` 是 namespace-global key，不是某个 slot 私有状态。
+`frontier` 是 namespace-global key，不是某个 slot 私有状态。它会继续保留，
+用于兼容旧 namespace，也是 coordinator 正常写入的全局快照。但在 Redis
+Cluster 中，它不再是允许清理 commit journal 的唯一证明，因为该 key 与其他
+slot 的 journal 可能在不同 shard 上独立 failover。
 
-### 4.3 `marker:{slotTag}`
+### 4.3 `frontier:{slotTag}`
+
+key：
+
+```text
+redis-gunyu-bisync:<checkpointName>:frontier:{slotTag}
+```
+
+类型：
+
+```text
+HASH
+```
+
+字段与 legacy global frontier 相同：
+
+- `version`
+- `run_id`
+- `bisync_generation`
+- `unit_seq`
+- `end_offset`
+- `mtime`
+
+这个 key 是 slot-local GC frontier fence。它不是“每个 slot 各自推进的
+进度”，而是在该 slot 清理 journal 时，把当时 namespace-global 的连续
+frontier 复制到同一个故障域。
+
+GC 在每个同 slot 事务内执行 `EVAL`。脚本先用 `HSET` 写 fence，再用 `DEL` 删除已覆盖的 journal，用 `ZREM` 清理索引。Redis 7 及以上还会在首次删除前检查调用方能否对该索引执行 `ZREM`。frontier 恢复会重试清理旧故障留下的孤立索引成员，并在同 slot 脚本内用 `EXISTS` 复查，使并发重建的 journal 保留索引。清理权限暂缺时，恢复仍可使用 fence。目标端 ACL 需要允许上述命令。每个窗口最多派发 64 个 slot 事务，随后收取回复。发送后断连时，事务的执行结果可能未知。
+
+完整 RDB 回放成功后，namespace 的代次加一，AOF 序号归零。root、journal 和 frontier 都记录代次。PSYNC 改名保留原代次和建立 RDB 边界的复制 ID。启动和模式迁移也读取低序号的 journal，因为 root 回滚时，新代次可能只保留在另一分片。同代快照优先当前复制历史，再考虑前一历史；同一复制历史内比较 offset。journal 只能按连续序号推进。如果新代次只剩序号大于 1 的 journal，又缺少同代基线，恢复无法确认连续进度。
+
+RDB 回放中途取消或任一 worker 写入失败时，保留上一次成功的根和 AOF 序号。切换模式时在 DB0 写入根、mode 和种子。当前源端 ID 用于找到命名空间，种子的 offset 保留产生该进度的复制历史 ID。若这个 ID 已退出源端的两条复制历史，且没有任何活跃历史上的持久进度，输入端会请求全量同步。若恢复点属于源端的第二复制 ID，即使本地缓存持有当前 ID，也需要源端 PSYNC 校验分叉边界。
+
+旧 hash 缺少代次字段时按第零代读取。旧版改名中断后，若两份根的代次和 offset 相同，可以继承旧映射指向的根的 origin。边界冲突时停止恢复。key 名保持兼容，但旧版程序会忽略新增字段。序号重置后用旧版继续读写同一 namespace，可能重复或跳过业务写入。降级时应通过新的全量同步建立恢复点。
+
+回放解析器在业务 key 过滤前识别 mirror marker。Redis 惰性过期可能在事务开头的 marker `SET` 前传播单键 `DEL` 或 `UNLINK`。只有紧邻的两条命令指向同一 marker key 时，解析器才接受这个前缀。其间出现的业务命令即使会被过滤，也会中断识别。无 marker 的事务及单条命令，只有能确认其中全部 key 属于内部命名空间时，才按控制写跳过。
+
+### 4.4 `marker:{slotTag}`
+
+`record_type=rdb` 的 `unit_seq` 单独给临时 RDB marker 编号。中断的全量回放可能留下 marker 和已经写入的业务键。只有完整回放后写入的根才能建立新的 AOF 恢复边界。
 
 key：
 
@@ -443,7 +481,7 @@ SET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11bb22cc33:marker:{slot-8
 
 `marker` 的职责是回环抑制，不是恢复点。
 
-### 4.4 `latest:{slotTag}`
+### 4.5 `latest:{slotTag}`
 
 key：
 
@@ -462,6 +500,7 @@ HASH
 - `version`
 - `run_id`
 - `syncer_id`
+- `bisync_generation`
 - `unit_seq`
 - `start_offset`
 - `end_offset`
@@ -492,7 +531,7 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11bb22cc33:latest:{slot-
 
 `latest` 只在 bisync `sync` 模式中充当 authoritative 恢复依据。
 
-### 4.5 `commit:{slotTag}:<unitSeq>`
+### 4.6 `commit:{slotTag}:<unitSeq>`
 
 key：
 
@@ -517,6 +556,7 @@ HASH
 - `version`
 - `run_id`
 - `syncer_id`
+- `bisync_generation`
 - `unit_seq`
 - `start_offset`
 - `end_offset`
@@ -545,7 +585,8 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11bb22cc33:commit:{slot-
 - 它对应哪个 source runId
 - 它覆盖的 offset 范围
 - 它落在哪个 slot
-- 它在本 namespace 中的单调序号 `unit_seq`
+- 它在当前 replay 序列中的序号 `unit_seq`；更新的完整 RDB root 可以在同一
+  namespace 内重置该序号
 
 这是 `pipeline`/`parallel` 模式的 journal record。
 
@@ -555,7 +596,7 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11bb22cc33:commit:{slot-
 - `commit` 只是“某个 unit 已经提交”的证据
 - 它必须和 `frontier` 联合起来，才能形成 authoritative 恢复点
 
-### 4.6 `index:{slotTag}`
+### 4.7 `index:{slotTag}`
 
 key：
 
@@ -591,7 +632,7 @@ ZADD redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11bb22cc33:index:{slot-8
 
 `index` 自己不保存恢复点，只保存索引关系。
 
-### 4.7 `rdb:{slotTag}:<unitSeq>`
+### 4.8 `rdb:{slotTag}:<unitSeq>`
 
 key 形式：
 
@@ -652,7 +693,7 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:latest:{slot-c} \
 
 3. 根据 `checkpointName=redis-gunyu-checkpoint-bisync:aa11`，扫描所有 recovery slots 对应的 `latest:{slotTag}`
 4. 只保留 `run_id` 匹配 `r1` 的记录
-5. 在这些记录中选出：
+5. 先选最新代次，再在同一历史和代次的记录中选出：
 
    - `end_offset` 最大的
    - 若 offset 相同，则 `mtime` 更新的优先
@@ -689,12 +730,22 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:latest:{slot-c} \
 
 `sync` 模式会把它包装成一笔真实事务：
 
+派发前，双向 sync 在槽内 latest hash 保存 `replay_pending:<unitSeq>`，pipeline/parallel 则存入槽内 GC frontier hash。该字段仅表示待确认。原生 marker 与业务事务完整成功后，同槽脚本核验尝试标识，发布 latest 或 commit/index 并清除待确认字段。存在未决批次时，恢复和模式迁移会返回错误。重启越过序号空洞时，需要核对后续 journal 的代、复制历史、序号、偏移、槽和摘要，已经确认的单元只补进度。若同槽后续写已生效，恢复会停在可能改变该槽写入顺序的前项。切换到 sync 前需要先闭合空洞。
+
+升级、回滚前先停掉旧写入者。旧版本无法识别这一协议。回滚应选择已经对账、排空待确认记录且普通 Cluster 根已追平的边界。历史断点本身无法证明旧版部分成功事务中哪些命令已生效。目标账号需要在元数据键上具备 EVAL、HGET、HMGET、HSET、HDEL 权限，standalone 需要允许 SELECT，写 commit 索引还需要 ZADD。
+
 ```redis
 MULTI
 SET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:marker:{slot-8338-x} \
   '{"version":"1","run_id":"r1","syncer_id":"syncer-a","unit_seq":9,"start_offset":121,"end_offset":140,"slot":8338,"digest":"deadbeef"}' \
   PX 86400000
 SET foo{slot-8338-x} value
+EXEC
+```
+
+逐项确认成功后，确认脚本写入以下字段并清除预留。
+
+```redis
 HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:latest:{slot-8338-x} \
   version 1 \
   run_id r1 \
@@ -705,7 +756,6 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:latest:{slot-8338-x} 
   slot 8338 \
   digest deadbeef \
   mtime 1710000010000000000
-EXEC
 ```
 
 提交成功后的语义：
@@ -714,7 +764,7 @@ EXEC
 - 业务命令成功落地
 - `latest:{slot-8338-x}` 成为该 slot 的最新 authoritative checkpoint
 
-下一次重启时，如果这条 `latest` 是所有 slot 中 offset 最大的记录，那么恢复起点就会直接选到 `offset=140`
+下一次重启时，如果这条 `latest` 是当前复制历史、当前代次在所有 slot 中 offset 最大的记录，那么恢复起点就会直接选到 `offset=140`
 
 <a id="6-bisync-pipelineparallel启动恢复与运行更新"></a>
 ## 6. bisync pipeline/parallel：启动恢复与运行更新
@@ -723,7 +773,8 @@ EXEC
 
 - 提交时记录 `commit journal`
 - 用 `index` 建立 journal 索引
-- 用 `frontier` 表示“已经连续闭合”的全局恢复前沿
+- legacy global `frontier` 与 slot-local GC frontier fence 都表示“已经连续
+  闭合”的全局恢复前沿
 - 恢复时不是简单取最大 `unit_seq`，而是从 `frontier` 后继续向前连续拼接
 
 ### 6.1 启动恢复
@@ -762,7 +813,7 @@ ZADD redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:index:{slot-1} \
 
 1. source 当前返回 `runId = r1`
 2. GunYu 从 `redis-gunyu-checkpoint-hash` 找到 `checkpointName=redis-gunyu-checkpoint-bisync:aa11`
-3. 读取：
+3. 读取 legacy global frontier：
 
    ```text
    redis-gunyu-checkpoint-bisync:aa11:frontier
@@ -775,21 +826,30 @@ ZADD redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:index:{slot-1} \
    frontier.end_offset = 321
    ```
 
-4. 计算：
+4. 同时读取所有 deterministic 的 slot-local GC frontier：
 
    ```text
-   minSeq = frontier.unit_seq + 1 = 10
+   redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:frontier:{slotTag}
    ```
 
-5. 扫所有 slot 的 `index:{slotTag}`，执行逻辑等价于：
+   只有 `run_id` 匹配当前 source 历史的 fence 才能参与选择。GunYu 会从 legacy
+   frontier 和全部匹配的 GC frontier 中选择较新的连续快照。
+
+5. 这个快照随后需要闭合的序号为：
+
+   ```text
+   nextSeq = frontier.unit_seq + 1 = 10
+   ```
+
+6. 扫所有 slot 的 `index:{slotTag}`，执行逻辑等价于：
 
    ```redis
-   ZRANGEBYSCORE <indexKey> 10 +inf
+   ZRANGEBYSCORE <indexKey> 1 +inf
    ```
 
-6. 得到候选 `commit` key
-7. 对这些 `commit` key 执行 `HGETALL`
-8. 按 `unit_seq` 重建连续前沿
+7. 得到候选 `commit` key，包括可能来自较新 RDB 的低序号 journal
+8. 对这些 `commit` key 执行 `HGETALL`
+9. 按 `unit_seq` 重建连续前沿
 
    在这个例子里：
 
@@ -797,14 +857,14 @@ ZADD redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:index:{slot-1} \
    - 恰好存在 `seq=10`
    - 中间没有缺口
 
-9. 因此前沿可推进为：
+10. 因此前沿可推进为：
 
    ```text
    unit_seq = 10
    end_offset = 400
    ```
 
-10. 最终启动恢复点就是：
+11. 最终启动恢复点就是：
 
     ```text
     run_id = r1
@@ -855,6 +915,12 @@ SET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:marker:{slot-8338-x} \
   '{"version":"1","run_id":"r1","syncer_id":"syncer-a","unit_seq":9,"start_offset":121,"end_offset":140,"slot":8338,"digest":"deadbeef"}' \
   PX 86400000
 SET foo{slot-8338-x} value
+EXEC
+```
+
+逐项确认成功后，确认脚本写入以下字段并清除预留。
+
+```redis
 HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:00000000000000000009 \
   version 1 \
   run_id r1 \
@@ -868,7 +934,6 @@ HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:
 ZADD redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:index:{slot-8338-x} \
   9 \
   redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:00000000000000000009
-EXEC
 ```
 
 注意，这一步提交成功后：
@@ -912,11 +977,11 @@ offset = 120
 直到 `unit 9` 也完成，coordinator 才会：
 
 1. 把 `seq=9` 和 `seq=10` 一起吸收入连续前沿
-2. 更新 `checkpointName:frontier`
-3. 删除已经被 frontier 吞并的 `commit` key
-4. 对对应的 `index` 做 `ZREM`
+2. 更新 legacy `checkpointName:frontier`
+3. 对每个受影响 slot，在同一事务内写 slot-local GC frontier fence、删除已覆盖
+   的 `commit` key，并从 `index` 删除对应 member
 
-更新后的效果可能是：
+全局快照写入及同 slot 脚本传播的写操作如下：
 
 ```redis
 HSET redis-gunyu-checkpoint-bisync:aa11:frontier \
@@ -926,9 +991,17 @@ HSET redis-gunyu-checkpoint-bisync:aa11:frontier \
   end_offset 160 \
   mtime 1710000011000000000
 
+MULTI
+HSET redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:frontier:{slot-8338-x} \
+  version 1 \
+  run_id r1 \
+  unit_seq 10 \
+  end_offset 160 \
+  mtime 1710000011000000000
 DEL redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:00000000000000000009
 DEL redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:commit:{slot-8338-x}:00000000000000000010
 ZREM redis-gunyu-bisync:redis-gunyu-checkpoint-bisync:aa11:index:{slot-8338-x} <commitKey9> <commitKey10>
+EXEC
 ```
 
 所以 `pipeline`/`parallel` 模式的恢复面是分两层推进的：
@@ -966,18 +1039,23 @@ bisync 启动时，首先要确定当前 runId 对应哪个 `checkpointName`。
 
 1. `sync -> pipeline|parallel`
 
-   - 从旧 namespace 扫 `latest`
-   - 选出最佳 `latest`
-   - 把它转成 seed
+   - 读取旧 namespace 的完成根并扫描各 slot 的 `latest`
+   - 根据代次和复制历史选取已确认的边界，种子中保留该边界的源端 ID
    - 在新 namespace 中写 root checkpoint 和 `frontier`
 
 2. `pipeline|parallel -> sync`
 
-   - 先读取旧 `frontier`
-   - 再读取 `frontier` 之后的 `commit journal`
+   - 读取旧 namespace 的完成根、全局 `frontier` 和各 slot 的 GC fence
+   - 从序号 1 读取索引中的 journal，在根或快照回滚时也能发现新代次
    - 重建连续前沿
    - 把前沿转成 seed
    - 在新 namespace 中写 root checkpoint 和一个 `latest`
+
+### 切换为普通回放
+
+切换前先停止原写入端。启动时，普通根会继承双向恢复选出的已确认边界。sync 比较已完成的 RDB 根与各槽的 latest，pipeline 和 parallel 则重建连续前沿。存在未决预留、缺口后的提交或相互冲突的历史时，迁移停止。普通根保留该偏移实际所属的复制 ID，以便源端在 PSYNC 中验证第二复制 ID 的有效范围。发布新映射时会再次核对旧映射。其他别名仍可使用原命名空间。
+
+单机 Redis 上，普通回放轮换 RunID 时会将新根写回恢复选中的 DB，映射保存在 DB 0。旧版双向根已占用普通根名时，启动会选择同槽的独立普通根名。
 
 所以：
 
@@ -1000,6 +1078,8 @@ checkpoint 相关删除主要有三类。
 
 这个删除逻辑主要是给非 bisync 或 shared root checkpoint 字段使用。
 
+清理已暂停的输入时，同一命名空间中的当前和前一 RunID 一并删除，最后删除恢复逻辑选中的 DB 或普通 Cluster 槽。清理中断后仍能从原确认位置恢复。这套顺序沿用现有断点格式。
+
 ### 8.2 周期性 stale checkpoint GC
 
 GC 的总体思路：
@@ -1008,8 +1088,13 @@ GC 的总体思路：
 2. 扫描 `redis-gunyu-checkpoint-hash`
 3. 对每个 `runId -> checkpointName`
 
-   - 如果 runId 仍存在，只删除过期副本，但尽量保留最新一份
-   - 如果 runId 已不存在，且这个 checkpoint 的全部副本都删空了，再删除 `checkpoint-hash` 里的映射
+   - 对活跃 runId 保留启动恢复会选中的根。单向根按 offset 选择。bisync 使用与启动相同的代次和 offset 比较规则，并保留活跃写入所在的 DB0。单向根缺失 offset 字段时继续读取其他候选，已写入的非法 offset 会报错。
+   - offset 为 0 的断点也可恢复。GC 删除过期根前会原子核对扫描到的字段，并检查待确认的回放预留。断点已刷新、扫描失败或 Redis 拒绝删除时，映射会保留到下次 GC。
+   - 单机 Redis 会在一次原子操作里核对失活 RunID 仍指向原命名空间，并遍历当前所有非空 DB，确认没有可恢复的根后才删除映射。在 Cluster 上，其他槽可以同时写入新的回放确认记录，因此 GC 保留 RunID 映射。已失活的映射可能在 Cluster 目标上累积。
+
+单机删除脚本会在 DB 0 检查 slot 0 的 latest 和 GC frontier 两个 hash。字段名以 `replay_pending:` 开头的预留会保护各 DB 中的双向根。即使根已经缺失，也会保留 RunID 映射，以便重启时找到未决事务。这两项检查需要对相应槽键执行 HKEYS 的权限。
+
+显式清理会向调用方返回 HDEL 拒绝错误。跨 DB 只删掉一部分时可以重试，已不存在的字段按成功处理。GC 需要 EVAL 及脚本内各项 Redis 命令的权限。
 
 这个 GC 主要围绕普通 checkpoint root 做，不负责通用扫描所有 bisync 派生 key。
 
@@ -1021,6 +1106,7 @@ GC 的总体思路：
 
 - root key：`checkpointName`
 - frontier key：`checkpointName:frontier`
+- per-slot GC frontier fence
 - per-slot `marker`
 - per-slot `latest`
 - per-slot `index`
@@ -1046,8 +1132,15 @@ GC 的总体思路：
 
    - `commit` 只表示单个 unit 已提交
    - `index` 只表示 journal 索引
-   - `frontier` 才表示当前已经连续闭合的全局恢复前沿
-   - authoritative 恢复点来自 `frontier + commit journal` 的连续重建结果
+   - legacy global `frontier` 继续保留并兼容旧 namespace
+   - slot-local GC frontier fence 是同一个全局连续 frontier 在 journal 所在 slot
+     的事务性副本
+   - authoritative 恢复点来自“legacy/GC frontier 选较新者，再用剩余 commit
+     journal 连续重建”的结果
+
+这个 fence 修复的是 Redis Cluster 不同 shard 独立 failover 时，journal 已清理但
+legacy global frontier 回退所导致的不可恢复重复回放风险。它不提供强一致，不会
+消除真实 journal gap 后的重放，也不能单独作为 Redis 8 durability qualification。
 
 如果只看一个 checkpoint key，很容易误解恢复语义。
 

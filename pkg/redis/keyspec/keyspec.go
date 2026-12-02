@@ -346,22 +346,21 @@ func sortExtractor(args []string) []int {
 // These commands only access multiple keys when a store target is present,
 // so it returns nil if no STORE-related argument is found.
 func geoRadiusStoreExtractor(args []string) []int {
-	if len(args) == 0 {
-		return nil
-	}
-	keys := []int{0}
-	hasStore := false
-	for i := 1; i < len(args)-1; i++ {
+	// Redis executes and routes to the last STORE/STOREDIST destination.
+	// COMMAND GETKEYS can report the first option for repeated STORE.
+	// Options start at index 4 for GEORADIUSBYMEMBER and 5 for GEORADIUS
+	// (index 4 is its distance unit).
+	destination := -1
+	for i := 4; i+1 < len(args); i++ {
 		if strings.EqualFold(args[i], "store") || strings.EqualFold(args[i], "storedist") {
-			keys = append(keys, i+1)
-			hasStore = true
-			break
+			destination = i + 1
+			i++ // The destination itself may be named STORE.
 		}
 	}
-	if !hasStore {
+	if destination < 0 {
 		return nil
 	}
-	return keys
+	return []int{0, destination}
 }
 
 // CommandKeys returns the list of key strings accessed by the command.

@@ -43,9 +43,7 @@ func TestIsBisyncMirroredTransactionIgnoresRecordMismatch(t *testing.T) {
 		}},
 	}
 
-	if !isBisyncMirroredTransaction(cmds) {
-		t.Fatalf("expected mirrored transaction with bisync marker to be suppressed")
-	}
+	assertMirroredTransactionSuppressed(t, cmds)
 }
 
 func TestIsBisyncMirroredTransactionMarkerOnly(t *testing.T) {
@@ -66,7 +64,22 @@ func TestIsBisyncMirroredTransactionMarkerOnly(t *testing.T) {
 		{Cmd: "set", Args: [][]byte{[]byte(checkpoint.BisyncMarkerKey("redis-gunyu-checkpoint-bisync:test-a", checkpoint.BisyncSlotTag(8338))), []byte(markerValue), []byte("px"), []byte("1000")}},
 	}
 
-	if !isBisyncMirroredTransaction(cmds) {
-		t.Fatalf("expected marker-only transaction to be suppressed")
+	assertMirroredTransactionSuppressed(t, cmds)
+}
+
+func assertMirroredTransactionSuppressed(t *testing.T, commands []bisyncAofCommand) {
+	t.Helper()
+	stream := [][]string{{"MULTI"}}
+	for _, cmd := range commands {
+		args := []string{cmd.Cmd}
+		for _, arg := range cmd.Args {
+			args = append(args, string(arg))
+		}
+		stream = append(stream, args)
+	}
+	stream = append(stream, []string{"EXEC"})
+	ro := NewRedisOutput(RedisOutputConfig{InputName: "mirror-test", BatchCmdCount: 4})
+	if units := parseBisyncTestStream(t, ro, stream); len(units) != 0 {
+		t.Fatalf("expected mirrored transaction to be suppressed, got %d units", len(units))
 	}
 }

@@ -247,10 +247,9 @@ func (s *Storer) GetReader(offset int64, verifyCrc bool) (*Reader, error) {
 	s.mux.RLock()
 	defer s.mux.RUnlock()
 
-	s.dataSetMux.Lock()
-	defer s.dataSetMux.Unlock()
-
-	ds := s.dataSet
+	// s.mux pins the run directory and excludes GC until AddReader. Holding
+	// dataSetMux across openFile would deadlock when CRC checks call hasWriter.
+	ds := s.getDataSet()
 	if !ds.InRange(offset) {
 		return nil, os.ErrNotExist
 	}
@@ -356,22 +355,27 @@ func (s *Storer) GetRdbWriter(r io.Reader, offset int64, rdbSize int64) (*RdbWri
 		left:    offset,
 		rdbSize: rdbSize,
 	}
-	s.dataSet = newDataSet(rdb, nil)
+	ds := newDataSet(rdb, nil)
+	s.dataSet = ds
 	rdb.AddWriter(w)
 	s.dataSetMux.Unlock()
 
 	obr := &observerProxy{
-		close: s.newRdbWCloseObserver(w, rdb),
+		close: func(args ...interface{}) {
+			rdb.DelWriter(w)
+			incomplete := args[2].(bool)
+			if incomplete {
+				// The writer discards its short .rdb.tmp. Drop the same
+				// snapshot from the live index so resume agrees with reopen.
+				ds.mux.Lock()
+				ds.rdb = nil
+				ds.mux.Unlock()
+			}
+		},
 	}
 	w.SetObserver(obr)
 
 	return w, nil
-}
-
-func (s *Storer) newRdbWCloseObserver(w *RdbWriter, rdb *dataSetRdb) func(args ...interface{}) {
-	return func(args ...interface{}) {
-		rdb.DelWriter(w)
-	}
 }
 
 func (s *Storer) GetAofWritter(r io.Reader, offset int64) (*AofWriter, error) {

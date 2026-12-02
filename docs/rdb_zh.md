@@ -50,6 +50,13 @@ load:
       prefixKeyBlacklist: test_ignore
 ```
 
+### Hash 字段过期
+
+全量同步和 RDB 导入支持 listpack 和哈希表两种编码中的字段过期时间。
+目标需要 Redis 7.4 或更高版本。GunYu 优先使用原生 `RESTORE`，
+命令回放使用 `HSET` 和带绝对时间戳的 `HPEXPIREAT`。
+整个键的过期时间独立保留。目标版本过低时，回放遇到这类 Hash 会明确报错并停止。
+
 ### Redis Modules RDB 边界
 
 RDB load 对 Redis 模块 keyspace 数据类型采用 opaque `RESTORE` 回放，不解析模块内部格式。目标 Redis 必须加载兼容模块，并保持 `replay.replayRdbEnableRestore: true`。

@@ -81,6 +81,33 @@ func (f *fakeNamespaceRedis) Close() error { return nil }
 
 func (f *fakeNamespaceRedis) Do(cmd string, args ...interface{}) (interface{}, error) {
 	switch strings.ToLower(cmd) {
+	case "eval":
+		if args[1] == 1 && strings.Contains(args[0].(string), "unpack(fields)") {
+			hash := f.hashes[args[2].(string)]
+			if _, pending := hash[args[3].(string)]; pending {
+				return int64(0), nil
+			}
+			fields := []interface{}{args[2]}
+			for i := 4; i < len(args); i += 3 {
+				field := args[i].(string)
+				value, present := hash[field]
+				if present != (args[i+1] == 1) || value != args[i+2] {
+					return int64(0), nil
+				}
+				fields = append(fields, field)
+			}
+			return f.Do("hdel", fields...)
+		}
+		// Model the slot-local GC script for the namespace recovery tests.
+		n := int(fakeNamespaceIntArg(args[1]))
+		keys := args[2 : 2+n]
+		if _, err := f.Do("hset", append([]interface{}{keys[0]}, args[2+n:]...)...); err != nil {
+			return nil, err
+		}
+		if _, err := f.Do("del", keys[2:]...); err != nil {
+			return nil, err
+		}
+		return f.Do("zrem", keys[1:]...)
 	case "set":
 		key := fakeNamespaceStringArg(args[0])
 		value := fakeNamespaceStringArg(args[1])
@@ -201,15 +228,18 @@ func (f *fakeNamespaceRedis) Do(cmd string, args ...interface{}) (interface{}, e
 		return reply, nil
 	case "zrem":
 		key := fakeNamespaceStringArg(args[0])
-		member := fakeNamespaceStringArg(args[1])
-		if _, ok := f.zsets[key][member]; ok {
-			delete(f.zsets[key], member)
-			if len(f.zsets[key]) == 0 {
-				delete(f.zsets, key)
+		removed := int64(0)
+		for _, raw := range args[1:] {
+			member := fakeNamespaceStringArg(raw)
+			if _, ok := f.zsets[key][member]; ok {
+				delete(f.zsets[key], member)
+				removed++
 			}
-			return int64(1), nil
 		}
-		return int64(0), nil
+		if len(f.zsets[key]) == 0 {
+			delete(f.zsets, key)
+		}
+		return removed, nil
 	case "del":
 		deleted := int64(0)
 		for _, raw := range args {
@@ -343,7 +373,7 @@ func seedFakeNamespaceHash(t *testing.T, cli *fakeNamespaceRedis, key string, ha
 	}
 }
 
-func TestResolveBisyncCheckpointNameMigratesSyncSeedToCurrentRunID(t *testing.T) {
+func TestResolveBisyncCheckpointNameMigratesSyncSeedWithOriginalRunID(t *testing.T) {
 	cli := newFakeNamespaceRedis()
 	s := newTestSyncerForCheckpointMigration()
 
@@ -388,7 +418,7 @@ func TestResolveBisyncCheckpointNameMigratesSyncSeedToCurrentRunID(t *testing.T)
 	snapshot, err := checkpoint.LoadBisyncFrontierSnapshot(
 		cli,
 		checkpoint.BisyncFrontierKey(newCheckpointName),
-		[]string{"new-run"},
+		[]string{"new-run", "old-run"},
 	)
 	if err != nil {
 		t.Fatalf("load migrated frontier failed: %v", err)
@@ -396,7 +426,7 @@ func TestResolveBisyncCheckpointNameMigratesSyncSeedToCurrentRunID(t *testing.T)
 	if snapshot == nil {
 		t.Fatalf("expected migrated frontier snapshot")
 	}
-	if snapshot.RunID != "new-run" || snapshot.UnitSeq != 7 || snapshot.Offset != 120 {
+	if snapshot.RunID != "old-run" || snapshot.UnitSeq != 7 || snapshot.Offset != 120 {
 		t.Fatalf("unexpected migrated frontier snapshot: %+v", snapshot)
 	}
 	if got := cli.hashes[config.CheckpointKeyHashKey]["new-run"]; got != newCheckpointName {
@@ -416,7 +446,7 @@ func TestResolveBisyncCheckpointNameMigratesSyncSeedToCurrentRunID(t *testing.T)
 	}
 }
 
-func TestResolveBisyncCheckpointNameMigratesPipelineSeedToCurrentRunID(t *testing.T) {
+func TestResolveBisyncCheckpointNameMigratesPipelineSeedWithOriginalRunID(t *testing.T) {
 	cli := newFakeNamespaceRedis()
 	s := newTestSyncerForCheckpointMigration()
 
@@ -437,6 +467,14 @@ func TestResolveBisyncCheckpointNameMigratesPipelineSeedToCurrentRunID(t *testin
 		t.Fatalf("seed frontier snapshot failed: %v", err)
 	}
 	oldSlotTag := checkpoint.BisyncSlotTag(1)
+	oldGCFrontierKey := checkpoint.BisyncGCFrontierKey(oldCheckpointName, oldSlotTag)
+	seedFakeNamespaceHash(t, cli, oldGCFrontierKey, (&checkpoint.BisyncFrontierSnapshot{
+		Version: config.Version,
+		RunID:   "old-run",
+		UnitSeq: 8,
+		Offset:  300,
+		MTime:   455,
+	}).HashArgs())
 	oldCommitKey := checkpoint.BisyncCommitRecordKey(oldCheckpointName, oldSlotTag, 10)
 	oldIndexKey := checkpoint.BisyncCommitIndexKey(oldCheckpointName, oldSlotTag)
 	seedFakeNamespaceHash(t, cli, oldCommitKey, (&checkpoint.BisyncCommitRecord{
@@ -472,7 +510,7 @@ func TestResolveBisyncCheckpointNameMigratesPipelineSeedToCurrentRunID(t *testin
 		t.Fatalf("expected migrated namespace, got original %s", newCheckpointName)
 	}
 
-	best, count, err := checkpoint.LoadBisyncLatestStartRecord(cli, newCheckpointName, []uint16{0}, []string{"new-run"})
+	best, count, err := checkpoint.LoadBisyncLatestStartRecord(cli, newCheckpointName, []uint16{0}, []string{"new-run", "old-run"})
 	if err != nil {
 		t.Fatalf("load migrated latest record failed: %v", err)
 	}
@@ -482,7 +520,7 @@ func TestResolveBisyncCheckpointNameMigratesPipelineSeedToCurrentRunID(t *testin
 	if best == nil {
 		t.Fatalf("expected migrated latest record")
 	}
-	if best.RunID != "new-run" || best.UnitSeq != 10 || best.EndOffset != 400 {
+	if best.RunID != "old-run" || best.UnitSeq != 10 || best.EndOffset != 400 {
 		t.Fatalf("unexpected migrated latest record: %+v", best)
 	}
 	if _, ok := cli.hashes[oldCheckpointName]; ok {
@@ -490,6 +528,9 @@ func TestResolveBisyncCheckpointNameMigratesPipelineSeedToCurrentRunID(t *testin
 	}
 	if _, ok := cli.hashes[checkpoint.BisyncFrontierKey(oldCheckpointName)]; ok {
 		t.Fatalf("expected old frontier snapshot to be deleted")
+	}
+	if _, ok := cli.hashes[oldGCFrontierKey]; ok {
+		t.Fatalf("expected old slot-local GC frontier to be deleted")
 	}
 	if _, ok := cli.hashes[oldIndexKey]; ok {
 		t.Fatalf("expected old commit index to be deleted")
@@ -499,6 +540,56 @@ func TestResolveBisyncCheckpointNameMigratesPipelineSeedToCurrentRunID(t *testin
 	}
 	if _, ok := cli.strings[oldMarkerKey]; ok {
 		t.Fatalf("expected old pipeline marker to be deleted")
+	}
+}
+
+func TestResolveBisyncCheckpointNameMigratesFromNewerGCFrontier(t *testing.T) {
+	cli := newFakeNamespaceRedis()
+	s := newTestSyncerForCheckpointMigration()
+
+	oldCheckpointName := "redis-gunyu-checkpoint-bisync:legacy-gc-frontier"
+	if err := checkpoint.SetCheckpointHash(cli, "old-run", oldCheckpointName); err != nil {
+		t.Fatalf("seed checkpoint hash failed: %v", err)
+	}
+	if err := checkpoint.SaveBisyncNamespaceMode(cli, oldCheckpointName, checkpoint.BisyncModeParallel); err != nil {
+		t.Fatalf("seed namespace mode failed: %v", err)
+	}
+	if err := checkpoint.SaveBisyncFrontierSnapshot(cli, checkpoint.BisyncFrontierKey(oldCheckpointName), &checkpoint.BisyncFrontierSnapshot{
+		Version: config.Version,
+		RunID:   "old-run",
+		UnitSeq: 1,
+		Offset:  100,
+		MTime:   1,
+	}); err != nil {
+		t.Fatalf("seed legacy frontier failed: %v", err)
+	}
+	oldGCFrontierKey := checkpoint.BisyncGCFrontierKey(oldCheckpointName, checkpoint.BisyncSlotTag(1))
+	seedFakeNamespaceHash(t, cli, oldGCFrontierKey, (&checkpoint.BisyncFrontierSnapshot{
+		Version: config.Version,
+		RunID:   "old-run",
+		UnitSeq: 3,
+		Offset:  300,
+		MTime:   3,
+	}).HashArgs())
+
+	newCheckpointName, err := s.resolveBisyncCheckpointNameWithClient(
+		cli,
+		[]string{"new-run", "old-run"},
+		checkpoint.BisyncModeSync,
+		[]uint16{1},
+	)
+	if err != nil {
+		t.Fatalf("resolve bisync checkpoint name failed: %v", err)
+	}
+	best, count, err := checkpoint.LoadBisyncLatestStartRecord(cli, newCheckpointName, []uint16{0}, []string{"new-run", "old-run"})
+	if err != nil {
+		t.Fatalf("load migrated latest record failed: %v", err)
+	}
+	if count != 1 || best == nil || best.RunID != "old-run" || best.UnitSeq != 3 || best.EndOffset != 300 {
+		t.Fatalf("unexpected migrated GC frontier seed: count=%d record=%+v", count, best)
+	}
+	if _, ok := cli.hashes[oldGCFrontierKey]; ok {
+		t.Fatalf("expected migrated GC frontier to be cleaned up")
 	}
 }
 
@@ -710,7 +801,7 @@ func TestResolveBisyncCheckpointNameMigrationProducesUsableRestartStartPoint(t *
 				seedFakeNamespaceHash(t, cli, record.Key, record.HashArgs())
 			},
 			replayMode: config.ReplayModeParallel,
-			wantRunID:  "new-run",
+			wantRunID:  "old-run",
 			wantOffset: 120,
 			wantSeq:    7,
 		},
@@ -753,7 +844,7 @@ func TestResolveBisyncCheckpointNameMigrationProducesUsableRestartStartPoint(t *
 					t.Fatalf("seed commit index failed: %v", err)
 				}
 			},
-			wantRunID:  "new-run",
+			wantRunID:  "old-run",
 			wantOffset: 400,
 			wantSeq:    10,
 		},
@@ -789,7 +880,7 @@ func TestResolveBisyncCheckpointNameMigrationProducesUsableRestartStartPoint(t *
 				return cli, nil
 			}
 
-			sp, err := ro.StartPoint(context.Background(), []string{"new-run"})
+			sp, err := ro.StartPoint(context.Background(), []string{"new-run", "old-run"})
 			if err != nil {
 				t.Fatalf("start point failed after migration: %v", err)
 			}

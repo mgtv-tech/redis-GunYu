@@ -547,8 +547,9 @@ func parseClusterShards(ret interface{}) ([]*config.RedisClusterShard, error) {
 				} else if key == "nodes" {
 					for _, node := range tv {
 						cNode := config.RedisNode{}
+						var role string
 						eleKvs, ok := node.([]interface{})
-						if !ok {
+						if !ok || len(eleKvs)%2 != 0 {
 							return nil, errors.Errorf("invalid result : %v", node)
 						}
 						for i := 0; i < len(eleKvs); i += 2 {
@@ -571,11 +572,7 @@ func parseClusterShards(ret interface{}) ([]*config.RedisClusterShard, error) {
 							case "hostname":
 								cNode.HostName, err = common.String(vv, nil)
 							case "role":
-								role, err := common.String(vv, nil)
-								if err != nil {
-									return nil, err
-								}
-								cNode.Role.Parse(role)
+								role, err = common.String(vv, nil)
 							case "replication-offset":
 								cNode.ReplOffset, err = common.Int64(vv, nil)
 							case "health":
@@ -595,10 +592,16 @@ func parseClusterShards(ret interface{}) ([]*config.RedisClusterShard, error) {
 						}
 						cNode.Address = fmt.Sprintf("%s:%d", ep, cNode.Port)
 
-						if cNode.Role == config.RedisRoleMaster {
+						// SHARDS calls a slave "replica". The config parser treats that spelling as All.
+						switch role {
+						case config.RedisRoleMasterStr:
+							cNode.Role = config.RedisRoleMaster
 							cShard.Master = cNode
-						} else {
+						case "replica", config.RedisRoleSlaveStr:
+							cNode.Role = config.RedisRoleSlave
 							cShard.Slaves = append(cShard.Slaves, cNode)
+						default:
+							return nil, errors.Errorf("CLUSTER SHARDS node %q has invalid role %q", cNode.Id, role)
 						}
 					}
 				}
@@ -765,16 +768,13 @@ func HGet(cli client.Redis, key string, field string) (string, error) {
 	return val, err
 }
 
-func HDel(cli client.Redis, key string, fileds ...string) error {
-	if len(fileds) == 1 {
-		_, err := cli.Do("hdel", key, fileds[0])
-		return err
+func HDel(cli client.Redis, key string, fields ...string) error {
+	args := make([]interface{}, 1, len(fields)+1)
+	args[0] = key
+	for _, field := range fields {
+		args = append(args, field)
 	}
-	args := []interface{}{key}
-	for _, f := range fileds {
-		args = append(args, f)
-	}
-	_, err := cli.Do("hdel", args...)
+	_, err := common.Int64(cli.Do("hdel", args...))
 	return err
 }
 
@@ -782,6 +782,6 @@ func HSet(cli client.Redis, key string, pairs ...interface{}) error {
 	// @TODO optimization : avoid copy
 	args := []interface{}{key}
 	args = append(args, pairs...)
-	_, err := cli.Do("hset", args...)
+	_, err := common.Int64(cli.Do("hset", args...))
 	return err
 }

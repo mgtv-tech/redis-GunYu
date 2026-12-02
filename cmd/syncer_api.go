@@ -211,13 +211,19 @@ func (sc *SyncerCmd) httpHandler(engine *gin.Engine) {
 		sc.getRunWait().Close(syncer.ErrStopSync)
 	})
 
-	syncerGroup.POST("pause", func(ctx *gin.Context) {
+	serializeInputControl := func(ctx *gin.Context) {
+		sc.inputControl.Lock()
+		defer sc.inputControl.Unlock()
+		ctx.Next()
+	}
+	syncerGroup.POST("pause", serializeInputControl, func(ctx *gin.Context) {
 		inputs := sc.parseInputsFromQuery(ctx)
 		if len(inputs) == 0 {
 			ctx.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
 		for _, input := range inputs {
+			delete(sc.resumeAfterCleanup, input)
 			sy := sc.setInputPaused(input, true)
 			if sy != nil {
 				sy.Pause()
@@ -225,13 +231,14 @@ func (sc *SyncerCmd) httpHandler(engine *gin.Engine) {
 		}
 	})
 
-	syncerGroup.POST("resume", func(ctx *gin.Context) {
+	syncerGroup.POST("resume", serializeInputControl, func(ctx *gin.Context) {
 		inputs := sc.parseInputsFromQuery(ctx)
 		if len(inputs) == 0 {
 			ctx.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
 		for _, input := range inputs {
+			delete(sc.resumeAfterCleanup, input)
 			sy := sc.setInputPaused(input, false)
 			if sy != nil {
 				sy.Resume()
@@ -247,13 +254,13 @@ func (sc *SyncerCmd) httpHandler(engine *gin.Engine) {
 		}
 		for _, input := range inputs {
 			sync := sc.getSyncer(input)
-			if sync.wait != nil && sync.sync.IsLeader() {
+			if sync.ownsInput() {
 				sync.wait.Close(syncer.ErrLeaderHandover)
 			}
 		}
 	})
 
-	syncerGroup.POST("fullsync", sc.fullSyncHandler)
+	syncerGroup.POST("fullsync", serializeInputControl, sc.fullSyncHandler)
 }
 
 func (sc *SyncerCmd) parseInputsFromQuery(ctx *gin.Context) []string {
@@ -275,6 +282,7 @@ func (sc *SyncerCmd) parseInputsFromQuery(ctx *gin.Context) []string {
 	}
 
 	realInputs := []string{}
+	seen := make(map[string]bool, len(inputs))
 	inputRedis := config.GetSyncerConfig().Input.Redis
 	for _, input := range inputs {
 		sy := sc.getSyncer(input)
@@ -296,8 +304,10 @@ func (sc *SyncerCmd) parseInputsFromQuery(ctx *gin.Context) []string {
 			if len(real) == 0 {
 				return nil
 			}
-			realInputs = append(realInputs, real)
-		} else {
+			input = real
+		}
+		if !seen[input] {
+			seen[input] = true
 			realInputs = append(realInputs, input)
 		}
 	}
@@ -319,38 +329,7 @@ func (sc *SyncerCmd) fullSyncHandler(ginCtx *gin.Context) {
 		flushCmd = "flushdb"
 	}
 
-	followers := []string{}
 	if config.GetSyncerConfig().Cluster != nil {
-		selfSyncs := map[string]syncerInfo{}
-		for _, in := range inputs {
-			syncer := sc.getSyncer(in)
-			if syncer.sync == nil {
-				sc.logger.Errorf("syncer does not exist : input(%s)", in)
-				ginCtx.AbortWithError(http.StatusBadRequest, fmt.Errorf("syncer does not exist : input(%s)", in))
-				return
-			}
-			if syncer.sync.IsLeader() {
-				selfSyncs[in] = syncer
-			}
-		}
-		if len(selfSyncs) != len(inputs) {
-			allSyncers, err := sc.allSyncers(sc.getRunWait().Context())
-			if err != nil {
-				sc.logger.Errorf("get all syncer processes error : %v", err)
-				ginCtx.AbortWithError(http.StatusInternalServerError, err)
-				return
-			}
-			for _, s := range allSyncers {
-				if s != config.GetSyncerConfig().Server.ListenPeer {
-					followers = append(followers, s)
-				}
-			}
-		}
-	}
-
-	// takeover leadership from leaders
-	// @TODO distribute fullSync to peers
-	if len(followers) > 0 {
 		err := sc.takeover(ctx, inputs)
 		if err != nil {
 			sc.logger.Errorf("takeover error : %v", err)
@@ -359,113 +338,137 @@ func (sc *SyncerCmd) fullSyncHandler(ginCtx *gin.Context) {
 		}
 	}
 
-	// pause all syncers, delete run IDs
+	// Preserve operator pauses. A retry also remembers which running inputs
+	// the previous attempt held after a partial or uncertain deletion.
+	if sc.resumeAfterCleanup == nil {
+		sc.resumeAfterCleanup = make(map[string]bool)
+	}
+	var newlyPaused []string
+	var histories [][]string
 	for _, input := range inputs {
-		sy := sc.setInputPaused(input, true)
-		if sy != nil {
-			sy.Pause()
-			sy.DelRunId()
+		sc.mutex.RLock()
+		paused, exists := sc.pausedInputs[input]
+		sc.mutex.RUnlock()
+		if !exists {
+			paused = config.GetSyncerConfig().Server.InitialPaused
 		}
+		if !paused {
+			newlyPaused = append(newlyPaused, input)
+			sc.resumeAfterCleanup[input] = true
+		}
+		sy := sc.setInputPaused(input, true)
+		if sy == nil {
+			ginCtx.AbortWithError(http.StatusInternalServerError, fmt.Errorf("input %s is unavailable", input))
+			return
+		}
+		sy.Pause()
+		ids, err := sy.ResetLocalHistory()
+		if err != nil {
+			ginCtx.AbortWithError(http.StatusInternalServerError, fmt.Errorf("reset local history for %s: %w", input, err))
+			return
+		}
+		histories = append(histories, ids)
 	}
 
 	// flushdb
 	if flushdb {
 		err := sc.flushdb(ctx, inputs, flushCmd)
 		if err != nil {
-			// resume @TODO
 			sc.logger.Errorf("flushdb error : %v", err)
 			ginCtx.AbortWithError(http.StatusInternalServerError, err)
 			return
 		}
 	}
 
-	// delete checkpoints,
-	// if flush all nodes of cluster, ignore... @TODO
-	err := sc.delCheckpoints(ctx, inputs)
+	changed, err := sc.clearInputCheckpoints(histories)
 	if err != nil {
-		sc.resume(ctx, inputs)
+		if !changed && !flushdb {
+			sc.resumeAfterFullsync(newlyPaused)
+		}
 		sc.logger.Errorf("delCheckpoint error : %v", err)
 		ginCtx.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
-
-	err = sc.resume(ctx, inputs)
-	if err != nil {
-		sc.logger.Errorf("resume error : %v", err)
-		ginCtx.AbortWithError(http.StatusInternalServerError, err)
-		return
-	}
+	sc.resumeAfterFullsync(inputs)
 }
 
 func (sc *SyncerCmd) takeover(ctx context.Context, inputs []string) error {
-	takeover := func() error {
-		cg := usync.NewConGroup(20)
-		group := cg.NewGroup(ctx, usync.WithCancelIfError(false))
-		syncers, err := sc.allSyncers(ctx)
+	pendingInputs := func() []string {
+		sc.mutex.RLock()
+		defer sc.mutex.RUnlock()
+		var pending []string
+		for _, input := range inputs {
+			if !sc.syncers[input].ownsInput() {
+				pending = append(pending, input)
+			}
+		}
+		return pending
+	}
+	requestHandover := func() error {
+		pending := pendingInputs()
+		if len(pending) == 0 {
+			return nil
+		}
+		peers, err := sc.allSyncers(ctx)
 		if err != nil {
 			return err
 		}
-
-		for _, vv := range syncers {
-			if vv == config.GetSyncerConfig().Server.ListenPeer {
+		group := usync.NewConGroup(20).NewGroup(ctx, usync.WithCancelIfError(false))
+		query := url.Values{"inputs": {strings.Join(pending, ",")}}.Encode()
+		sent := false
+		for _, peer := range peers {
+			if peer == config.GetSyncerConfig().Server.ListenPeer {
 				continue
 			}
-			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/syncer/handover", vv), nil)
-			query := url.Values{}
-			query.Set("inputs", strings.Join(inputs, ","))
-			req.URL.RawQuery = query.Encode()
-
+			sent = true
+			peer := peer
 			group.Go(func(ctx context.Context) error {
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+peer+"/syncer/handover?"+query, nil)
+				if err != nil {
+					return err
+				}
 				resp, err := http.DefaultClient.Do(req)
 				if err != nil {
 					return err
 				}
-				if resp.StatusCode != 200 {
-					return fmt.Errorf("status code : %d", resp.StatusCode)
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					return fmt.Errorf("handover from %s: %s", peer, resp.Status)
 				}
-				sc.logger.Infof("takeover leader from %s", vv)
+				sc.logger.Infof("requested handover from %s for inputs %v", peer, pending)
 				return nil
 			})
 		}
-		return group.Wait()
-	}
-
-	err := util.RetryLinearJitter(ctx, func() error {
-		return takeover()
-	}, 10, time.Second, 0.3)
-	if err != nil {
+		err = group.Wait()
+		if !sent && len(pendingInputs()) != 0 {
+			return errors.New("no peer available for handover")
+		}
 		return err
 	}
 
-	// check results
-	sleepC := 0
+	// Preserve the initial and subsequent retry budgets. Re-read ownership
+	// before each retry: a peer may reject a request after it already resigned.
+	attempts := 10
 	for {
-		select {
-		case <-time.After(1 * time.Second):
-			sleepC++
-			if sleepC > 5 {
-				sleepC = 0
-				err = util.RetryLinearJitter(ctx, func() error {
-					return takeover()
-				}, 3, time.Second, 0.3)
-				if err != nil {
-					return err
-				}
+		err := util.RetryLinearJitter(ctx, requestHandover, attempts, time.Second, 0.3)
+		for poll := 0; poll < 6; poll++ {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		sc.mutex.RLock()
-		allIsLeader := true
-		for _, sy := range sc.syncers {
-			if allIsLeader && !sy.sync.IsLeader() {
-				allIsLeader = false
+			pending := pendingInputs()
+			if len(pending) == 0 {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("takeover inputs %v: %w", pending, err)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
 			}
 		}
-		sc.mutex.RUnlock()
-		if allIsLeader {
-			return nil
-		}
+		attempts = 3
 	}
 }
 
@@ -553,78 +556,92 @@ func (sc *SyncerCmd) flushdb(ctx context.Context, inputs []string, flushCmd stri
 	}, 10, time.Second, 0.3)
 }
 
-func (sc *SyncerCmd) delCheckpoints(ctx context.Context, inputs []string) error {
-	runIdMap := make(map[string]struct{}, len(inputs)*2)
+func (sc *SyncerCmd) delCheckpoints(_ context.Context, inputs []string) error {
+	var histories [][]string
 	for _, in := range inputs {
 		sy := sc.getSyncer(in)
-		if sy.wait == nil {
-			continue
-		}
-		runIds := sy.sync.RunIds()
-		for _, id := range runIds {
-			runIdMap[id] = struct{}{}
-		}
-	}
-
-	delCheckpoint := func(cli client.Redis) error {
-		data, err := checkpoint.GetAllCheckpointHash(cli)
-		if err != nil {
-			return fmt.Errorf("get checkpoint from hash error : redis(%v), err(%v)", cli.Addresses(), err)
-		}
-		if len(data)%2 == 1 {
-			return fmt.Errorf("the number of values of checkpoint hash is not even : addr(%v)", data)
-		}
-		for i := 0; i < len(data)-1; i += 2 {
-			runId := data[i]
-			cpn := data[i+1]
-			_, exist := runIdMap[runId]
-			if exist {
-				err = checkpoint.DelCheckpoint(cli, cpn, runId)
-				if err != nil {
-					return fmt.Errorf("DelStaleCheckpoint : cp(%s), runId(%s), error(%v)", cpn, runId, err)
-				}
-			}
-		}
-		return nil
-	}
-
-	if config.GetSyncerConfig().Output.Redis.Type == config.RedisTypeCluster {
-		cli, err := client.NewRedis(*config.GetSyncerConfig().Output.Redis)
-		if err != nil {
-			sc.logger.Errorf("new redis error : addr(%s), err(%v)", config.GetSyncerConfig().Output.Redis.Address(), err)
-			return err
-		}
-		err = delCheckpoint(cli)
-		cli.Close()
-		if err != nil {
-			return err
-		}
-	} else if config.GetSyncerConfig().Output.Redis.IsStandaloneData() {
-		outputs := config.GetSyncerConfig().Output.Redis.SelNodes(config.GetSyncerConfig().Input.Mode != config.InputModeStatic, config.SelNodeStrategyMaster)
-		for _, out := range outputs {
-			cli, err := client.NewRedis(out)
-			if err != nil {
-				return err
-			}
-			err = delCheckpoint(cli)
-			cli.Close()
-			if err != nil {
-				return err
+		if sy.wait != nil {
+			if ids := sy.sync.RunIds(); len(ids) > 0 {
+				histories = append(histories, ids)
 			}
 		}
 	}
-
-	return nil
+	_, err := sc.clearInputCheckpoints(histories)
+	return err
 }
 
-func (sc *SyncerCmd) resume(ctx context.Context, inputs []string) error {
-	for _, input := range inputs {
-		sy := sc.setInputPaused(input, false)
-		if sy != nil {
-			sy.Resume()
+func (sc *SyncerCmd) clearInputCheckpoints(histories [][]string) (bool, error) {
+	cfg := config.GetSyncerConfig()
+	output := cfg.Output.Redis
+	var targets []config.RedisConfig
+	if output.Type == config.RedisTypeCluster {
+		targets = []config.RedisConfig{*output}
+	} else if output.IsStandaloneData() {
+		targets = output.SelNodes(cfg.Input.Mode != config.InputModeStatic, config.SelNodeStrategyMaster)
+	}
+
+	changed := false
+	for _, target := range targets {
+		cli, err := client.NewRedis(target)
+		if err != nil {
+			return changed, err
+		}
+		mutated, err := clearTargetCheckpoints(cli, histories)
+		cli.Close()
+		changed = changed || mutated
+		if err != nil {
+			return changed, err
 		}
 	}
-	return nil
+	return changed, nil
+}
+
+func clearTargetCheckpoints(cli client.Redis, histories [][]string) (bool, error) {
+	pairs, err := checkpoint.GetAllCheckpointHash(cli)
+	if err != nil {
+		return false, fmt.Errorf("get checkpoint from hash error: redis(%v): %w", cli.Addresses(), err)
+	}
+	if len(pairs)%2 != 0 {
+		return false, fmt.Errorf("the number of values of checkpoint hash is not even: %v", pairs)
+	}
+	names := make(map[string]string, len(pairs)/2)
+	for i := 0; i < len(pairs); i += 2 {
+		names[pairs[i]] = pairs[i+1]
+	}
+	changed := false
+	for _, ids := range histories {
+		// GetCheckpointHash resolves the first mapped run ID. Clear its
+		// namespace last, and delete both aliases together when it is shared.
+		var namespaces []string
+		seen := make(map[string]bool)
+		for _, id := range ids {
+			name := names[id]
+			if name != "" && !seen[name] {
+				namespaces = append(namespaces, name)
+				seen[name] = true
+			}
+		}
+		for i := len(namespaces) - 1; i >= 0; i-- {
+			name := namespaces[i]
+			mutated, err := checkpoint.DelCheckpointHistory(cli, name, ids)
+			changed = changed || mutated
+			if err != nil {
+				return changed, fmt.Errorf("DelCheckpoint: cp(%s), runIds(%v): %w", name, ids, err)
+			}
+		}
+	}
+	return changed, nil
+}
+
+func (sc *SyncerCmd) resumeAfterFullsync(inputs []string) {
+	for _, input := range inputs {
+		if sc.resumeAfterCleanup[input] {
+			delete(sc.resumeAfterCleanup, input)
+			if sy := sc.setInputPaused(input, false); sy != nil {
+				sy.Resume()
+			}
+		}
+	}
 }
 
 func (sc *SyncerCmd) allInputs(ctx context.Context) []string {
@@ -643,6 +660,11 @@ func (sc *SyncerCmd) allOutputs(ctx context.Context) []config.RedisConfig {
 }
 
 func (sc *SyncerCmd) allSyncers(ctx context.Context) ([]string, error) {
-	ips, err := sc.clusterCli.Discover(sc.getRunWait().Context(), sc.registerKey)
-	return ips, err
+	sc.mutex.RLock()
+	cli := sc.clusterCli
+	sc.mutex.RUnlock()
+	if cli == nil {
+		return nil, errors.New("cluster discovery is not ready")
+	}
+	return cli.Discover(ctx, sc.registerKey)
 }

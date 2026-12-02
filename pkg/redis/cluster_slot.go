@@ -12,15 +12,21 @@ import (
 
 // @TODO it's deprecated
 func GetSlotDistribution(cli client.Redis) ([]SlotOwner, error) {
+	owners, err := getSlotOwners(cli)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(owners, func(i, j int) bool {
+		return owners[i].SlotLeftBoundary < owners[j].SlotLeftBoundary
+	})
+	return owners, nil
+}
+
+func getSlotOwners(cli client.Redis) ([]SlotOwner, error) {
 	content, err := cli.Do("cluster", "slots")
 	if err != nil {
 		return nil, err
 	}
-	return parseSlotDistribution(content)
-}
-
-func parseSlotDistribution(content interface{}) ([]SlotOwner, error) {
-
 	shards, ok := content.([]interface{})
 	if !ok {
 		return nil, errors.Errorf("invalid result : %v", content)
@@ -28,18 +34,22 @@ func parseSlotDistribution(content interface{}) ([]SlotOwner, error) {
 
 	ret := make([]SlotOwner, 0, 3)
 	// fetch each shard info
-	for _, shard := range shards {
+	for index, shard := range shards {
 		shardVar, ok := shard.([]interface{})
-		if !ok {
-			return nil, errors.Errorf("invalid result : %v", shard)
+		if !ok || len(shardVar) < 3 {
+			return nil, errors.Errorf("CLUSTER SLOTS range %d requires two bounds and a primary: %v", index, shard)
 		}
-		left, err1 := common.Int(shardVar[0], nil)
-		if err1 != nil {
-			return nil, errors.WithStack(err1)
+		left, err := common.Int(shardVar[0], nil)
+		if err != nil {
+			return nil, errors.Errorf("CLUSTER SLOTS range %d left bound: %w", index, err)
 		}
-		right, err2 := common.Int(shardVar[1], nil)
-		if err2 != nil {
-			return nil, errors.WithStack(err1)
+		// Returning the successful left conversion's error here used to accept a nil right bound.
+		right, err := common.Int(shardVar[1], nil)
+		if err != nil {
+			return nil, errors.Errorf("CLUSTER SLOTS range %d right bound: %w", index, err)
+		}
+		if left < 0 || right < left || right >= 16384 {
+			return nil, errors.Errorf("CLUSTER SLOTS range %d has invalid bounds [%d, %d]", index, left, right)
 		}
 
 		// iterator each role
@@ -47,7 +57,7 @@ func parseSlotDistribution(content interface{}) ([]SlotOwner, error) {
 		slave := make([]string, 0, 2)
 		for i := 2; i < len(shardVar); i++ {
 			roleVar, ok := shardVar[i].([]interface{})
-			if !ok {
+			if !ok || len(roleVar) < 2 {
 				return nil, errors.Errorf("invalid result : %v", shardVar[i])
 			}
 			ip, err := common.String(roleVar[0], nil)
@@ -74,72 +84,25 @@ func parseSlotDistribution(content interface{}) ([]SlotOwner, error) {
 		})
 	}
 
-	// sort by the slot range
-	sort.Slice(ret, func(i, j int) bool {
-		return ret[i].SlotLeftBoundary < ret[j].SlotLeftBoundary
-	})
 	return ret, nil
 }
 
 func GetClusterSlotDistribution(cli client.Redis) (map[string]*config.RedisSlots, *config.RedisSlots, error) {
-	content, err := cli.Do("cluster", "slots")
+	owners, err := getSlotOwners(cli)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	shards, ok := content.([]interface{})
-	if !ok {
-		return nil, nil, errors.Errorf("invalid result : %v", content)
-	}
-
 	redisSlots := &config.RedisSlots{}
 	slotMap := make(map[string]*config.RedisSlots)
-	for _, shard := range shards {
-		shardVar, ok := shard.([]interface{})
-		if !ok {
-			return nil, nil, errors.Errorf("invalid result : %v", shard)
-		}
-		left, err1 := common.Int(shardVar[0], nil)
-		if err1 != nil {
-			return nil, nil, errors.WithStack(err1)
-		}
-		right, err2 := common.Int(shardVar[1], nil)
-		if err2 != nil {
-			return nil, nil, errors.WithStack(err1)
-		}
-		redisSlots.Ranges = append(redisSlots.Ranges, config.RedisSlotRange{
-			Left:  left,
-			Right: right,
-		})
-
-		for i := 2; i < len(shardVar); i++ {
-			roleVar, ok := shardVar[i].([]interface{})
-			if !ok {
-				return nil, nil, errors.Errorf("invalid result : %v", shardVar[i])
+	for _, owner := range owners {
+		slots := config.RedisSlotRange{Left: owner.SlotLeftBoundary, Right: owner.SlotRightBoundary}
+		redisSlots.Ranges = append(redisSlots.Ranges, slots)
+		for _, addr := range append(owner.Slave, owner.Master) {
+			if slotMap[addr] == nil {
+				slotMap[addr] = &config.RedisSlots{}
 			}
-			ip, err := common.String(roleVar[0], nil)
-			if err != nil {
-				return nil, nil, errors.WithStack(err)
-			}
-			port, err := common.Int(roleVar[1], nil)
-			if err != nil {
-				return nil, nil, errors.WithStack(err)
-			}
-			ipPort := fmt.Sprintf("%s:%d", ip, port)
-			slots, ok := slotMap[ipPort]
-			if !ok {
-				slotMap[ipPort] = &config.RedisSlots{
-					Ranges: []config.RedisSlotRange{
-						{
-							Left: left, Right: right,
-						},
-					},
-				}
-			} else {
-				slots.Ranges = append(slots.Ranges, config.RedisSlotRange{
-					Left: left, Right: right,
-				})
-			}
+			slotMap[addr].Ranges = append(slotMap[addr].Ranges, slots)
 		}
 	}
 

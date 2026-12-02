@@ -172,7 +172,7 @@ start_standalone() {
 build_nonbisync_binaries() {
   local tmp_root=$1
   mkdir -p "${tmp_root}/gocache"
-  (cd "${ROOT}" && GOCACHE="${tmp_root}/gocache" go build -o "${tmp_root}/redisGunYu" ./main.go)
+  build_test_syncer "${tmp_root}"
   (cd "${ROOT}" && GOCACHE="${tmp_root}/gocache" go build -o "${tmp_root}/bisync_compare" ./tests/bisync/cmd/bisync_compare)
   (cd "${ROOT}" && GOCACHE="${tmp_root}/gocache" go build -o "${tmp_root}/nonbisync_workload" ./tests/nonbisync/cmd/nonbisync_workload)
 }
@@ -262,7 +262,9 @@ start_syncer_process() {
   local conf_file=$2
   local log_file=$3
   "${tmp_root}/redisGunYu" -conf "${conf_file}" -cmd sync >"${log_file}" 2>&1 &
-  echo $!
+  local pid=$!
+  record_smoke_syncer_pid "${pid}"
+  echo "${pid}"
 }
 
 restart_syncer_via_api() {

@@ -8,6 +8,7 @@ import (
 	"github.com/mgtv-tech/redis-GunYu/config"
 	redisclient "github.com/mgtv-tech/redis-GunYu/pkg/redis/client"
 	"github.com/mgtv-tech/redis-GunYu/pkg/redis/client/common"
+	"github.com/stretchr/testify/require"
 )
 
 type fakeRedis struct {
@@ -140,5 +141,57 @@ func TestReadKeyStateQuotesBinaryString(t *testing.T) {
 	want := `string:"a\x00b\n"`
 	if state != want {
 		t.Fatalf("unexpected state\nwant: %s\ngot:  %s", want, state)
+	}
+}
+
+func TestCompareSnapshotsHonorsCollectionOrdering(t *testing.T) {
+	for _, tc := range []struct {
+		kind, command         string
+		args                  []interface{}
+		leftState, rightState string
+	}{
+		{"set", "smembers", []interface{}{"k"}, `set:"a"|"b"`, `set:"a"|"b"`},
+		{"list", "lrange", []interface{}{"k", 0, -1}, `list:"b"|"a"`, `list:"a"|"b"`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			read := func(first, second string) string {
+				t.Helper()
+				var calls []string
+				cli := fakeRedis{do: func(cmd string, args ...interface{}) (interface{}, error) {
+					calls = append(calls, cmd)
+					switch cmd {
+					case "type":
+						require.Equal(t, []interface{}{"k"}, args)
+						return tc.kind, nil
+					case tc.command:
+						require.Equal(t, tc.args, args)
+						return []interface{}{[]byte(first), []byte(second)}, nil
+					default:
+						t.Fatalf("unexpected Redis request %s %v", cmd, args)
+						return nil, nil
+					}
+				}}
+				state, err := readKeyState(cli, "k")
+				require.NoError(t, err)
+				require.Equal(t, []string{"type", tc.command}, calls)
+				return state
+			}
+
+			left, right := read("b", "a"), read("a", "b")
+			require.Equal(t, tc.leftState, left)
+			require.Equal(t, tc.rightState, right)
+			lhs := &clusterSnapshot{keys: map[string]string{"k": left}}
+			rhs := &clusterSnapshot{keys: map[string]string{"k": right}}
+			err := compareSnapshots(lhs, rhs)
+			if tc.kind == "set" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "value mismatch on key k")
+			}
+
+			rhs.keys = map[string]string{"q": right}
+			require.Len(t, lhs.keys, len(rhs.keys))
+			require.ErrorContains(t, compareSnapshots(lhs, rhs), "key set mismatch: left_only=[k] right_only=[q]")
+		})
 	}
 }
