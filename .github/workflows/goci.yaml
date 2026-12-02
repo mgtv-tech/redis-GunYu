@@ -101,7 +101,7 @@ jobs:
         with:
           name: unit-coverage
           path: .artifacts/tests/unit
-      - uses: codecov/codecov-action@1af58845a975a7985b0beb0cbe6fbbb71a41dbad # v5.5.3
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
           files: .artifacts/tests/unit/coverage.out
