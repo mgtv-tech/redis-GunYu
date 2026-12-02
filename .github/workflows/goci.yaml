@@ -14,6 +14,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  TEST_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+
 jobs:
   build-redis:
     name: Build Redis ${{ matrix.redis }}
@@ -86,7 +89,7 @@ jobs:
 
   publish-coverage:
     name: Publish coverage to Codecov
-    needs: unit
+    needs: [unit, integration-redis, e2e-smoke-nonbisync, e2e-smoke-bisync]
     if: github.repository == 'mgtv-tech/redis-GunYu' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -99,12 +102,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: unit-coverage
-          path: .artifacts/tests/unit
+          pattern: '*-coverage'
+          path: coverage-reports
+      - name: Validate and merge Go coverage profiles
+        run: bash tests/integration/merge_codecov_profiles.sh coverage-reports > project-coverage.out
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
-          files: .artifacts/tests/unit/coverage.out
+          files: project-coverage.out
           disable_search: true
           fail_ci_if_error: true
 
@@ -146,6 +151,12 @@ jobs:
           chmod +x ".tools/redis/${{ matrix.redis }}/bin/"*
           export PATH="${{ github.workspace }}/.tools/redis/${{ matrix.redis }}/bin:${PATH}"
           make test-integration
+      - uses: actions/upload-artifact@v4
+        with:
+          name: integration-${{ matrix.redis }}-coverage
+          path: .artifacts/tests/integration/${{ env.TEST_RUN_ID }}/results/coverage.out
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Upload integration evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -171,11 +182,20 @@ jobs:
       - name: Non-bisync E2E smoke
         env:
           SMOKE_CASES: nonbisync
+          SMOKE_COVERAGE: "1"
           REDIS_SERVER_BIN: ${{ github.workspace }}/.tools/redis/7.4.1/bin/redis-server
         run: |
           chmod +x .tools/redis/7.4.1/bin/*
           export PATH="${{ github.workspace }}/.tools/redis/7.4.1/bin:${PATH}"
           make test-e2e-smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nonbisync-coverage
+          path: |
+            .artifacts/tests/e2e-smoke/${{ env.TEST_RUN_ID }}/status.tsv
+            .artifacts/tests/e2e-smoke/${{ env.TEST_RUN_ID }}/*/coverage.out
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Upload non-bisync evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -201,11 +221,20 @@ jobs:
       - name: Bisync E2E smoke
         env:
           SMOKE_CASES: bisync
+          SMOKE_COVERAGE: "1"
           REDIS_SERVER_BIN: ${{ github.workspace }}/.tools/redis/7.4.1/bin/redis-server
         run: |
           chmod +x .tools/redis/7.4.1/bin/*
           export PATH="${{ github.workspace }}/.tools/redis/7.4.1/bin:${PATH}"
           make test-e2e-smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bisync-coverage
+          path: |
+            .artifacts/tests/e2e-smoke/${{ env.TEST_RUN_ID }}/status.tsv
+            .artifacts/tests/e2e-smoke/${{ env.TEST_RUN_ID }}/*/coverage.out
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Upload bisync evidence
         if: always()
         uses: actions/upload-artifact@v4

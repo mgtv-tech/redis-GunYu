@@ -45,3 +45,19 @@ func TestReplayDecoderCountsFrameBytes(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+func TestIncompleteReplicationFrameNeverReturnsResumeOffset(t *testing.T) {
+	for _, wire := range []string{"", "\n", "+OK\n", ":invalid\r\n", "$-2\r\n", "$3\r\nab", "$1\r\nx!!", "*-2\r\n", "*bad\r\n", "*1\r\ninvalid\r\n"} {
+		d := NewDecoder(bufio.NewReader(strings.NewReader(":42\r\n" + wire)))
+		_, firstOffset, err := MustDecodeOpt(d)
+		require.NoError(t, err)
+		require.EqualValues(t, 5, firstOffset)
+		_, nextOffset, err := MustDecodeOpt(d)
+		require.Error(t, err, "frame %q", wire)
+		require.EqualValues(t, -1, nextOffset)
+	}
+	resp, offset, err := MustDecodeOpt(NewDecoder(bufio.NewReader(strings.NewReader("*-1\r\n"))))
+	require.NoError(t, err)
+	require.Equal(t, &Array{Value: nil}, resp)
+	require.EqualValues(t, 5, offset)
+}

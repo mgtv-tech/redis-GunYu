@@ -61,3 +61,27 @@ func TestSlotTransitionRestartDecision(t *testing.T) {
 		require.True(t, command.diffTypology(context.Background(), true, true, in, out, true, true, config.SelNodeStrategyMaster, true))
 	}
 }
+
+func TestShardSlotComparisonIgnoresDiscoveryOrder(t *testing.T) {
+	shard := func(left, right int) *config.RedisClusterShard {
+		return &config.RedisClusterShard{Slots: config.RedisSlots{Ranges: []config.RedisSlotRange{{Left: left, Right: right}}}}
+	}
+	before := []*config.RedisClusterShard{shard(0, 8191), shard(8192, 16383)}
+	require.True(t, shardsEqual(before, []*config.RedisClusterShard{before[1], before[0]}))
+	require.False(t, shardsEqual(before, before[:1]))
+	require.False(t, shardsEqual(before, []*config.RedisClusterShard{shard(0, 8192), shard(8193, 16383)}))
+}
+
+func TestMigrationProbePropagatesUnavailableSource(t *testing.T) {
+	db := miniredis.RunT(t)
+	cfg := clusterTestRedis(db.Addr())
+	cfg.SetClusterShards([]*config.RedisClusterShard{{Master: config.RedisNode{Address: db.Addr()}}})
+	db.SetError("ERR topology unavailable")
+	migrating, err := checkMigrating(context.Background(), cfg)
+	require.ErrorContains(t, err, "topology unavailable")
+	require.False(t, migrating)
+	db.Close()
+	migrating, err = checkMigrating(context.Background(), cfg)
+	require.Error(t, err)
+	require.False(t, migrating)
+}

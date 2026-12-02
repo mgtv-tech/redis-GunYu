@@ -59,7 +59,8 @@ pull-request workflow runs this gate on both Ubuntu and macOS.
   cluster, exports the discovered topology, and runs required integration
   tests with `-count=1`. The Sentinel client integration test additionally
   creates and cleans up its own 3-Sentinel/1-master/2-replica topology. Missing
-  or skipped tests are rejected using `testjson_gate`.
+  or skipped tests are rejected using `testjson_gate`. The tested packages'
+  Go coverage profile is saved in `results/coverage.out`.
 - Run `bash tests/integration/run_cluster_integration.sh topology` to exercise
   failover and writes during slot migration on a disposable cluster. Run
   `bash tests/integration/run_cluster_integration.sh workload` to check the
@@ -73,6 +74,13 @@ pull-request workflow runs this gate on both Ubuntu and macOS.
   each started GunYu PID as `collected` or `missing` in `coverage-pids.tsv`.
   A force-killed process may be missing. A case with no covered statements
   fails the collection gate. Use a fresh run ID for each collection.
+- On master, CI combines the unit profile, integration profiles from both Redis
+  versions, and a profile for every passing smoke case. Unit and integration tests
+  instrument packages across the module with `-coverpkg=./...`. The publisher
+  checks each expected profile for covered statements and uploads their block-level
+  union to Codecov. The Codecov project line coverage target is 90%. The Go
+  statement coverage gate runs
+  separately in `make test-coverage`.
 - `run_sentinel_e2e.sh` also stops GunYu while Sentinel promotes a source
   replica. It reads the pre-promotion write on that replica, records both
   replication IDs, and checks partial PSYNC, the new checkpoint, and ordered

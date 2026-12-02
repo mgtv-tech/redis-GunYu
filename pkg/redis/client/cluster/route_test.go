@@ -245,3 +245,37 @@ func TestTxnBatcherPutResolvesCommandKeysOnce(t *testing.T) {
 		t.Fatalf("expected command key resolution once, got %d", called)
 	}
 }
+
+func TestStrictRoutingRejectsUnavailableKeysAndNodes(t *testing.T) {
+	cluster := newRedirectTestCluster()
+	cluster.safeRand = util.NewSafeRand(1)
+	node := newRedirectTestNode("owner")
+	assignRouteTestKey(cluster, "{owned}one", node)
+	cluster.commandGetKeysFn = func(cmd string, args ...interface{}) ([]string, error) {
+		return nil, errors.New("introspection failed")
+	}
+	for _, tc := range []struct {
+		cmd  string
+		args []interface{}
+		want string
+	}{
+		{"INFO", nil, "no node found"},
+		{"GET", []interface{}{struct{}{}}, "unknown type"},
+		{"MSET", []interface{}{struct{}{}, "value"}, "get key of parameter"},
+		{"MSETNX", []interface{}{"{absent}", "value"}, "no node found"},
+		{"DEL", []interface{}{"{owned}one", "{absent}"}, "no node found"},
+		{"CUSTOM", []interface{}{"{owned}one"}, "introspection failed"},
+	} {
+		owner, err := cluster.ChooseNodeWithCmdStrict(tc.cmd, tc.args...)
+		if owner != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("route %s %v = %v, %v; expected %q", tc.cmd, tc.args, owner, err, tc.want)
+		}
+	}
+	cluster.Close()
+	for _, cmd := range []string{"PING", "MSET"} {
+		_, err := cluster.ChooseNodeWithCmdStrict(cmd, "{owned}one")
+		if err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Fatalf("route %s after close = %v", cmd, err)
+		}
+	}
+}

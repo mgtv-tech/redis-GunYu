@@ -148,7 +148,8 @@ set +e
   TEST_REDIS_STANDALONE_PIDFILE="${REDIS_ROOT}/standalone-${STANDALONE_PORT}/redis.pid" \
   TEST_REDIS_STANDALONE_ADDR="127.0.0.1:${STANDALONE_PORT}" \
   TEST_REDIS_CLUSTER_VERSION="${REDIS_VERSION}" \
-  go test -json -tags=integration -count=1 "${PACKAGES[@]}"
+  go test -json -tags=integration -count=1 -coverpkg=./... -covermode=atomic \
+    -coverprofile="${RESULT_ROOT}/coverage.out" "${PACKAGES[@]}"
 ) > "${RESULT_ROOT}/go-test.jsonl"
 GO_TEST_STATUS=$?
 set -e

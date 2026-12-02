@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -572,4 +573,47 @@ func TestConcurrentReplicaAdmissionAndDrain(t *testing.T) {
 			t.Fatalf("iteration %d: active=%d accepting=%t", iteration, active, accepting)
 		}
 	}
+}
+
+type failingHistoryChannel struct {
+	*syncMetaTestChannel
+	failure error
+}
+
+func (c failingHistoryChannel) DelRunId(id string) error {
+	c.runChanges = append(c.runChanges, id)
+	return c.failure
+}
+
+func TestActiveHistoryResetValidatesBothIDsBeforeDeleting(t *testing.T) {
+	s := newStateTestSyncer(true)
+	defer s.channel.Close()
+	source := NewRedisInput(s.cfg.Input)
+	s.input = source
+	original := strings.Repeat("b", 40)
+	c := &syncMetaTestChannel{}
+	s.channel = c
+	for _, prior := range []string{"", strings.Repeat("0", 40), original} {
+		c.runChanges = nil
+		source.setRunIds([]string{original, prior})
+		ids, err := s.ResetLocalHistory()
+		require.NoError(t, err)
+		require.Equal(t, []string{original}, ids)
+		require.Equal(t, []string{"delete " + original}, c.runChanges)
+	}
+	c.runChanges = nil
+	source.setRunIds([]string{original, "truncated"})
+	_, err := s.ResetLocalHistory()
+	require.Error(t, err)
+	require.Empty(t, c.runChanges)
+	source.setRunIds([]string{original})
+	s.DelRunId()
+	require.Equal(t, []string{"delete " + original}, c.runChanges)
+	c.runChanges = nil
+	failure := errors.New("store busy")
+	s.channel = failingHistoryChannel{c, failure}
+	ids, err := s.ResetLocalHistory()
+	require.ErrorIs(t, err, failure)
+	require.Empty(t, ids)
+	require.Equal(t, []string{original}, c.runChanges)
 }

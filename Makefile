@@ -90,7 +90,7 @@ test-prereqs:
 .PHONY: test-unit
 test-unit:
 	mkdir -p "$(ARTIFACT_ROOT)/unit"
-	go test ./... -count=1 -coverprofile="$(ARTIFACT_ROOT)/unit/coverage.out"
+	go test ./... -count=1 -coverpkg=./... -coverprofile="$(ARTIFACT_ROOT)/unit/coverage.out"
 	go tool cover -func="$(ARTIFACT_ROOT)/unit/coverage.out" > "$(ARTIFACT_ROOT)/unit/coverage.txt"
 
 .PHONY: test-race

@@ -257,3 +257,59 @@ func TestOrdinaryReplayCheckpointFailureWindows(t *testing.T) {
 		})
 	}
 }
+
+// A stale resume offset, an unverifiable cluster slot or a failed metadata
+// operation must never let the caller acknowledge the next business batch.
+type checkpointReplyTarget struct {
+	fakeReplyRedis
+	kind            config.RedisType
+	reserve, finish interface{}
+	publishAttempts int
+}
+
+func (c *checkpointReplyTarget) RedisType() config.RedisType { return c.kind }
+func (c *checkpointReplyTarget) Do(cmd string, args ...interface{}) (interface{}, error) {
+	if cmd == "eval" {
+		switch args[0] {
+		case reserveOrdinary:
+			return c.reserve, nil
+		case finishOrdinaryDB, finishReplay:
+			c.publishAttempts++
+			return c.finish, nil
+		}
+	}
+	return nil, fmt.Errorf("unexpected command %s", cmd)
+}
+
+type unresolvedSlotBatch struct{ fakeReplyBatcher }
+
+func (*unresolvedSlotBatch) TransactionSlot() (uint16, bool) { return 0, false }
+
+func TestOrdinaryReplayRejectsUnconfirmedOffsets(t *testing.T) {
+	write := []cmdExecution{{Cmd: "incr", Args: []interface{}{[]byte("counter")}}}
+	for _, tc := range []struct {
+		name    string
+		target  checkpointReplyTarget
+		cmds    []cmdExecution
+		end     int64
+		want    string
+		publish int
+	}{
+		{"no transaction", checkpointReplyTarget{}, write, 11, "batcher unavailable", 0},
+		{"stale offset", checkpointReplyTarget{fakeReplyRedis: fakeReplyRedis{batcher: &fakeReplyBatcher{}}}, write, 10, "does not follow", 0},
+		{"unverified node", checkpointReplyTarget{kind: config.RedisTypeCluster, fakeReplyRedis: fakeReplyRedis{batcher: &fakeReplyBatcher{}}}, write, 11, "cannot verify", 0},
+		{"unknown slot", checkpointReplyTarget{kind: config.RedisTypeCluster, fakeReplyRedis: fakeReplyRedis{batcher: &unresolvedSlotBatch{}}}, write, 11, "no business slot", 0},
+		{"watch unsupported", checkpointReplyTarget{fakeReplyRedis: fakeReplyRedis{batcher: &fakeReplyBatcher{}}}, write, 11, "watch", 0},
+		{"reservation refused", checkpointReplyTarget{reserve: int64(0), fakeReplyRedis: fakeReplyRedis{batcher: &fakeReplyBatcher{}}}, nil, 11, "reservation reply", 0},
+		{"lost before publish", checkpointReplyTarget{reserve: int64(1), finish: int64(0), fakeReplyRedis: fakeReplyRedis{batcher: &fakeReplyBatcher{}}}, nil, 11, "missing reservation", 1},
+		{"lost cluster reservation", checkpointReplyTarget{kind: config.RedisTypeCluster, reserve: int64(1), finish: int64(0), fakeReplyRedis: fakeReplyRedis{batcher: &fakeReplyBatcher{}}}, nil, 11, "missing reservation", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := checkpoint.CheckpointInfo{Key: "checkpoint", RunId: "r", Offset: 10}
+			db, err := confirmedOrdinaryBatch(&tc.target, cp, tc.cmds, 0, 10, tc.end)
+			require.ErrorContains(t, err, tc.want)
+			require.Zero(t, db)
+			require.Equal(t, tc.publish, tc.target.publishAttempts)
+		})
+	}
+}

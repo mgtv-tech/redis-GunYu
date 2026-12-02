@@ -6,9 +6,13 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/mgtv-tech/redis-GunYu/config"
 	"github.com/mgtv-tech/redis-GunYu/pkg/redis"
 	"github.com/mgtv-tech/redis-GunYu/pkg/redis/client/common"
@@ -188,5 +192,47 @@ func TestRedisInputSelectsResumeSource(t *testing.T) {
 				assert.Equal(t, "hello", string(body), "RDB body left unread by syncMeta")
 			}
 		})
+	}
+}
+
+func TestPSyncStopsAtRejectedNegotiationStep(t *testing.T) {
+	for _, stage := range []string{"listening-port", "capa", "psync"} {
+		for _, failure := range []string{"error", "unexpected reply"} {
+			t.Run(stage+"/"+failure, func(t *testing.T) {
+				source := miniredis.RunT(t)
+				var attempts atomic.Int32
+				source.Server().SetPreHook(func(p *server.Peer, cmd string, args ...string) bool {
+					name := strings.ToLower(cmd)
+					if name == "replconf" {
+						name = strings.ToLower(args[0])
+					} else if name != "psync" {
+						return false
+					}
+					attempts.Add(1)
+					if name != stage {
+						p.WriteInline("OK")
+						return true
+					}
+					if failure == "error" {
+						p.WriteError("ERR negotiation rejected")
+					} else {
+						p.WriteInline("UNAVAILABLE")
+					}
+					return true
+				})
+				cfg := config.RedisConfig{Type: config.RedisTypeStandalone, Addresses: []string{source.Addr()}}
+				conn, err := redis.NewStandaloneRedis(cfg)
+				require.NoError(t, err)
+				defer conn.Close()
+				ri := NewRedisInput(cfg)
+				defer ri.Stop()
+				_, full, _, err := ri.pSync(conn, Offset{RunId: "existing", Offset: 42})
+				require.Error(t, err)
+				require.False(t, full)
+				expected := map[string]int32{"listening-port": 1, "capa": 2, "psync": 3}
+				require.Equal(t, expected[stage], attempts.Load())
+				require.Empty(t, ri.RunIds())
+			})
+		}
 	}
 }

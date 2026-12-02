@@ -10,6 +10,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/alicebob/miniredis/v2/server"
 	"github.com/mgtv-tech/redis-GunYu/pkg/redis/client/common"
+	"github.com/mgtv-tech/redis-GunYu/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -220,5 +221,102 @@ func TestTransactionStopsWhenRedirectionCannotBeCompleted(t *testing.T) {
 			require.False(t, a.Exists(key))
 			require.False(t, b.Exists(key))
 		})
+	}
+}
+
+func TestBatchLifecycleRejectsWrongReplyPhase(t *testing.T) {
+	s := miniredis.RunT(t)
+	c := newRedirectTestCluster()
+	defer c.Close()
+	assignRouteTestKey(c, "{k}", newRedirectTestNode(s.Addr()))
+	b := c.NewBatch().(*Batch)
+	reply, err := b.Exec()
+	require.NoError(t, err)
+	require.Empty(t, reply)
+	require.ErrorIs(t, b.Dispatch(), common.ErrUnsupported)
+	_, err = b.Receive()
+	require.ErrorIs(t, err, common.ErrUnsupported)
+	require.Zero(t, b.GetBatchSize())
+	require.NoError(t, b.Put("SET", "{k}", "value"))
+	require.Equal(t, 1, b.GetBatchSize())
+	// Only Exec can issue writes on an ordinary batch.
+	require.False(t, s.Exists("{k}"))
+	_, err = b.Exec()
+	require.NoError(t, err)
+	c.pipeline = nil
+	p := c.NewBatcher(true).(*batch2)
+	require.NoError(t, p.Dispatch())
+	reply, err = p.Receive()
+	require.NoError(t, err)
+	require.Empty(t, reply)
+	require.Zero(t, p.GetBatchSize())
+	require.NoError(t, p.Put("INCR", "{k}"))
+	require.Equal(t, 1, p.GetBatchSize())
+	_, err = p.Exec()
+	require.ErrorIs(t, err, common.ErrUnsupported)
+	_, err = p.Receive()
+	require.ErrorIs(t, err, ErrNoConnection)
+	v, err := s.Get("{k}")
+	require.NoError(t, err)
+	require.Equal(t, "value", v)
+}
+
+func TestImportingNodeErrorsAreReportedWithoutRepeatingCommand(t *testing.T) {
+	for _, stage := range []string{"asking", "reply", "closed"} {
+		t.Run(stage, func(t *testing.T) {
+			db := miniredis.RunT(t)
+			cluster := newRedirectTestCluster()
+			defer cluster.Close()
+			node := newRedirectTestNode(db.Addr())
+			cluster.nodes[node.address] = node
+			if stage == "closed" {
+				node.shutdown()
+			} else {
+				db.Server().SetPreHook(func(p *server.Peer, cmd string, args ...string) bool {
+					if strings.EqualFold(cmd, "ASKING") {
+						if stage == "asking" {
+							p.WriteError("ERR import unavailable")
+						} else {
+							p.WriteInline("OK")
+						}
+						return true
+					}
+					if strings.EqualFold(cmd, "GET") {
+						p.Close()
+						return true
+					}
+					return false
+				})
+			}
+			_, err := cluster.handleAsk(node, "ASK 12 "+node.address, "GET", []interface{}{"key"})
+			require.ErrorContains(t, err, "handleAsk")
+		})
+	}
+}
+
+func TestNodeIntrospectionFailsClosedAfterTopologyLoss(t *testing.T) {
+	c := newRedirectTestCluster()
+	c.safeRand = util.NewSafeRand(1)
+	defer c.Close()
+	_, err := c.ChooseNodeWithCmdStrict("custom", "key")
+	require.ErrorContains(t, err, "no node found")
+	s := miniredis.RunT(t)
+	node := newRedirectTestNode(s.Addr())
+	for slot := range c.slots {
+		c.slots[slot] = node
+	}
+	c.nodes[node.address] = node
+	s.SetError("DENIED introspection")
+	_, err = c.ChooseNodeWithCmdStrict("custom", "key")
+	require.ErrorContains(t, err, "DENIED")
+	for _, cmd := range []string{"MOVED", "ASK"} {
+		var reply interface{}
+		if cmd == "ASK" {
+			reply, err = c.handleAsk(node, cmd, "GET", []interface{}{"key"})
+		} else {
+			reply, err = c.handleMove(node, cmd, "GET", []interface{}{"key"})
+		}
+		require.ErrorContains(t, err, "invalid response")
+		require.Nil(t, reply)
 	}
 }
