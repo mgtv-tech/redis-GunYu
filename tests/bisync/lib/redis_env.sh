@@ -266,7 +266,8 @@ declared_test_ports() {
   local script=$1
 
   local resolved
-  if resolved=$(REDIS_GUNYU_TEST_PORTS_DUMP=1 bash "${script}" 2>/dev/null); then
+  if grep -qE '^[[:space:]]*if .*REDIS_GUNYU_TEST_PORTS_DUMP' "${script}" &&
+     resolved=$(REDIS_GUNYU_TEST_PORTS_DUMP=1 bash "${script}" 2>/dev/null); then
     local scanned
     scanned="$(printf '%s\n' "${resolved}" | _test_ports_scan_numbers)"
     if [[ -n "${scanned}" ]]; then
@@ -291,14 +292,14 @@ declared_test_ports() {
       exit
     }
   ' "${script}")
-  if [[ -n "${derived}" ]] && \
-     TEST_PORT_OFFSET="" TEST_PORT_BLOCK_END="" test_ports_derive "${derived}" >/dev/null 2>&1; then
-    offset=${TEST_PORT_OFFSET}
-    unset TEST_PORT_OFFSET TEST_PORT_BLOCK_END
+  if [[ -n "${derived}" ]] && offset=$(test_ports_derive "${derived}" >/dev/null && test_port_at 0); then
     awk -v base="${offset}" '
-      match($0, /test_port_at[ \t]+[0-9]+/) {
-        slot = substr($0, RSTART + 13, RLENGTH - 13) + 0
-        print base + slot
+      {
+        while (match($0, /test_port_at[ \t]+[0-9]+/)) {
+          slot = substr($0, RSTART + 13, RLENGTH - 13) + 0
+          print base + slot
+          $0 = substr($0, RSTART + RLENGTH)
+        }
       }
     ' "${script}" | sort -nu
     return 0

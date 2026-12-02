@@ -137,9 +137,7 @@ cat4_name="$(awk '
     exit
   }
 ' "${ROOT}/tests/bisync/run_category4.sh")"
-TEST_PORT_OFFSET="" TEST_PORT_BLOCK_END="" test_ports_derive "${cat4_name}" >/dev/null
-cat4_offset="${TEST_PORT_OFFSET}"
-unset TEST_PORT_OFFSET TEST_PORT_BLOCK_END
+cat4_offset="$(test_ports_derive "${cat4_name}" >/dev/null && test_port_at 0)"
 while IFS= read -r declared; do
   [[ -n "${declared}" ]] || continue
   if (( declared < cat4_offset || declared > cat4_offset + TEST_PORT_SPAN - 1 )); then
@@ -148,7 +146,26 @@ while IFS= read -r declared; do
   fi
 done <<< "${declared_cat4_ports}"
 
-# A runner that does not listen on any port must still resolve to nothing.
+# A runner without a port-dump hook must be inspected without executing it.
+fallback_script="${TMP_ROOT}/fallback.sh"
+cat >"${fallback_script}" <<'BASH'
+touch "$(dirname "$0")/fallback-executed"
+exit 1
+test_ports_derive probe-category-a
+PORTS=("${FIRST_PORT:-$(test_port_at 0)}" "${LAST_PORT:-$(test_port_at 7)}")
+BASH
+declared_test_ports "${fallback_script}" >"${TMP_ROOT}/fallback-ports"
+[[ ! -e "${TMP_ROOT}/fallback-executed" ]]
+[[ "$(cat "${TMP_ROOT}/fallback-ports")" == "${block_a_start}"$'\n'"$((block_a_start + 7))" ]]
+[[ -z "${TEST_PORT_OFFSET+x}" && -z "${TEST_PORT_BLOCK_END+x}" ]]
+(
+  export TEST_PORT_OFFSET=21000 TEST_PORT_BLOCK_END=21031
+  declared_test_ports "${fallback_script}" >"${TMP_ROOT}/fallback-ports"
+  [[ "$(cat "${TMP_ROOT}/fallback-ports")" == $'21000\n21007' ]]
+  [[ "${TEST_PORT_OFFSET}" == 21000 && "${TEST_PORT_BLOCK_END}" == 21031 ]]
+)
+
+# The integration runner chooses ports at runtime and has no declared defaults.
 declared_go_integration_ports="$(declared_test_ports "${ROOT}/tests/integration/run_go_integration.sh")"
 [[ -z "${declared_go_integration_ports}" ]]
 
