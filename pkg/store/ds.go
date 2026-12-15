@@ -86,12 +86,14 @@ func (r *dataSetRdb) Close() {
 		return
 	}
 	r.mux.Lock()
-	defer r.mux.Unlock()
-	if r.writer != nil {
-		r.writer.Close()
+	writer := r.writer
+	readers := append([]*RdbReader(nil), r.readers...)
+	r.mux.Unlock()
+	if writer != nil {
+		writer.Close()
 	}
-	for _, r := range r.readers {
-		r.Close()
+	for _, rd := range readers {
+		rd.Close()
 	}
 }
 
@@ -165,7 +167,7 @@ func (a *dataSetAof) Close() {
 	}
 	a.mux.Lock()
 	writer := a.writer
-	readers := a.readers
+	readers := append([]*AofRotateReader(nil), a.readers...)
 	a.mux.Unlock()
 	if writer != nil {
 		writer.Close()
@@ -313,7 +315,7 @@ func (ds *dataSet) InRange(offset int64) bool {
 func (ds *dataSet) Close() {
 	ds.mux.Lock()
 	rdb := ds.rdb
-	aof := ds.aofSegs
+	aof := append([]*dataSetAof(nil), ds.aofSegs...)
 	ds.mux.Unlock()
 	if rdb != nil {
 		rdb.Close()
@@ -325,7 +327,7 @@ func (ds *dataSet) Close() {
 
 func (ds *dataSet) CloseAofWriter() {
 	ds.mux.Lock()
-	aof := ds.aofSegs
+	aof := append([]*dataSetAof(nil), ds.aofSegs...)
 	ds.mux.Unlock()
 	for _, a := range aof {
 		a.Close()

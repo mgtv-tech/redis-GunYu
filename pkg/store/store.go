@@ -170,8 +170,10 @@ func (s *Storer) resetDataSet() {
 	s.logger.Debugf("Storer reset dataset : %s", s.dir)
 
 	s.dataSetMux.Lock()
-	defer s.dataSetMux.Unlock()
 	ra := s.dataSet
+	s.dataSet = newDataSet(nil, nil)
+	s.dataSetMux.Unlock()
+
 	if ra != nil {
 		ra.Close()
 	}
@@ -190,8 +192,6 @@ func (s *Storer) resetDataSet() {
 		}
 		return nil
 	})
-
-	s.dataSet = newDataSet(nil, nil)
 }
 
 func (s *Storer) Close() error {
